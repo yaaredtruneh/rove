@@ -1,0 +1,3 @@
+RAFT CONSENSUS STUDY GUIDE
+
+Leader election: followers become candidates after a randomized election timeout; a candidate needs votes from a majority. Log replication: the leader appends entries and commits once a majority has stored them. Safety: a candidate's log must be at least as up to date as the voter's log. Membership changes use joint consensus.

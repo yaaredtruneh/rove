@@ -64,8 +64,11 @@ enum Cmd {
         engine: bool,
     },
     Evaluate {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "queries")]
         direct: bool,
+        /// Labeled known-item suite, e.g. testdata/demo-home.queries.json
+        #[arg(long)]
+        queries: Option<PathBuf>,
     },
     #[command(name = "__extract", hide = true)]
     Extract {
@@ -153,8 +156,10 @@ fn run() -> Result<()> {
                 rove::bench::experiment(&dir, chunks, runs, threads)?;
             }
         }
-        Some(Cmd::Evaluate { direct }) => {
-            if direct {
+        Some(Cmd::Evaluate { direct, queries }) => {
+            if let Some(queries) = queries {
+                rove::eval::run(&dir, threads, &queries)?;
+            } else if direct {
                 rove::bench::quality_direct(&dir, threads)?;
             } else {
                 rove::bench::quality_engine(&dir, threads)?;

@@ -1,0 +1,7 @@
+REFERENCES
+
+Margaret Liu — Professor of Computer Science, Princeton University. Thesis advisor. mliu@cs.princeton.edu
+
+Tom Alvarez — Engineering Manager, Stripe Ledger. Managed me 2018–2022. tom.alvarez@example.com
+
+Jenny Park — Staff Engineer, Dropbox. Sync engine tech lead. jpark@example.com

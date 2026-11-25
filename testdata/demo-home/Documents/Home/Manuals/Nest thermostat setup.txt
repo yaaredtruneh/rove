@@ -1,0 +1,3 @@
+NEST THERMOSTAT SETUP
+
+Wiring: Rh red, W1 white, G green, Y1 yellow, C blue. The old thermostat had no C wire so we used the Nest power connector at the furnace. Eco temperatures: 62°F heating, 80°F cooling.

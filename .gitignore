@@ -1,5 +1,6 @@
 /target/
 /.rove/
+/.rove-demo/
 *.sock
 
 /benchmarks/data/

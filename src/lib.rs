@@ -1,5 +1,6 @@
 pub mod bench;
 pub mod daemon;
+pub mod eval;
 pub mod ingest;
 pub mod model;
 pub mod search;
