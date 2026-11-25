@@ -1,0 +1,3 @@
+Rechargeable batteries
+
+Lithium ions move between electrodes during charging and discharging. Electrode chemistry affects energy density and cycle life. Thermal management is essential to prevent overheating in electric vehicles.

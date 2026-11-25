@@ -1,0 +1,98 @@
+[
+  {
+    "path": "profile.md",
+    "text": "Alex Chen \u2014 R\u00e9sum\u00e9\n\nEducation: Princeton University, bachelor of science in computer science.\n\nExperience: Software engineer at Meta. Built reliable messaging infrastructure and led database migration projects."
+  },
+  {
+    "path": "paper-017.txt",
+    "text": "The Second World War\n\nAllied shipping in the Atlantic carried food and military supplies. German submarines attacked merchant convoys. Escort vessels and improvements in radar helped protect the supply routes during the global conflict of 1939\u20131945."
+  },
+  {
+    "path": "record-021.txt",
+    "text": "Residential lease\n\nThe tenant must give thirty days written notice before ending the rental agreement. A security deposit covers damage beyond ordinary wear. The landlord is responsible for maintaining heating and plumbing."
+  },
+  {
+    "path": "record-022.txt",
+    "text": "Employment agreement\n\nThe employee receives paid annual leave and health insurance. Confidential business information must not be disclosed after employment ends. Either party may terminate this agreement with four weeks notice."
+  },
+  {
+    "path": "record-023.txt",
+    "text": "Home insurance policy\n\nThis policy covers damage to the dwelling caused by fire and storms. Flood damage is excluded unless the homeowner purchases additional coverage. Claims must include photographs and repair estimates."
+  },
+  {
+    "path": "record-024.txt",
+    "text": "Annual income filing\n\nThe taxpayer reports wages, interest income, and allowable deductions. Keep receipts for charitable donations and business expenses. Submit the return to the revenue authority before the filing deadline."
+  },
+  {
+    "path": "record-025.txt",
+    "text": "Invoice INV-482\n\nAcme Studio billed Northstar Design for website development. The amount due is 2400 dollars. Payment is due within thirty days. Bank transfer details appear below the itemized services."
+  },
+  {
+    "path": "record-026.txt",
+    "text": "Knee rehabilitation\n\nAfter ligament surgery, the patient should gradually restore joint movement. A physiotherapist supervises strengthening exercises and balance training. Avoid running until the surgeon confirms adequate recovery."
+  },
+  {
+    "path": "record-027.txt",
+    "text": "Clinical trial protocol\n\nParticipants are randomly assigned to a treatment group or a placebo group. Neither clinicians nor patients know the assignment. Adverse events and changes in blood pressure are recorded at each visit."
+  },
+  {
+    "path": "record-028.txt",
+    "text": "Kitchen safety\n\nRefrigerate cooked food promptly. Keep raw poultry separate from vegetables and use a food thermometer to check doneness. Wash hands and cutting boards to prevent bacterial contamination."
+  },
+  {
+    "path": "record-029.txt",
+    "text": "Sourdough bread\n\nMix flour, water, salt, and active starter. Allow the dough to ferment before shaping. Bake in a hot covered pot to develop a crisp crust. Adjust hydration according to the flour used."
+  },
+  {
+    "path": "record-030.txt",
+    "text": "Coastal ecosystems\n\nCoral reefs provide shelter for fish and invertebrates. Rising ocean temperatures cause bleaching when corals lose their symbiotic algae. Marine protected areas reduce fishing pressure but cannot prevent warming."
+  },
+  {
+    "path": "record-031.txt",
+    "text": "Urban housing study\n\nHigh rents force lower-income households to move farther from employment. Increasing apartment construction near public transport can improve affordability. The study compares zoning restrictions across metropolitan areas."
+  },
+  {
+    "path": "record-032.txt",
+    "text": "Medieval fortifications\n\nStone castles defended strategic river crossings. Thick walls, towers, and moats made sieges difficult. Improvements in artillery eventually reduced the military value of these defensive structures."
+  },
+  {
+    "path": "record-033.txt",
+    "text": "Software deployment checklist\n\nRun automated tests before releasing the service. Deploy to a small group of servers and monitor error rates. Roll back if latency increases or database migrations fail. Keep credentials out of application logs."
+  },
+  {
+    "path": "record-034.txt",
+    "text": "Observing the night sky\n\nA telescope collects light from distant stars and galaxies. Planets reflect sunlight and move against the background stars. Dark observing sites reveal faint nebulae that city lights obscure."
+  },
+  {
+    "path": "record-035.txt",
+    "text": "Piano practice\n\nBegin with scales and slow exercises using both hands. Practice difficult measures separately, then join them into phrases. A metronome helps maintain steady rhythm while learning a new piece."
+  },
+  {
+    "path": "record-036.txt",
+    "text": "Rail service proposal\n\nMore frequent commuter trains could reduce road congestion. The proposal adds evening departures and improves connections between regional stations. Passenger counts will guide timetable revisions."
+  },
+  {
+    "path": "record-037.txt",
+    "text": "Retirement planning\n\nRegular contributions to a diversified investment portfolio can support income after leaving employment. Account for inflation, fees, and longevity. Asset allocation should reflect the time remaining before retirement."
+  },
+  {
+    "path": "record-038.txt",
+    "text": "Efficient irrigation\n\nDrip lines deliver water directly to plant roots. Soil moisture sensors prevent unnecessary watering. Scheduling irrigation before sunrise reduces evaporation and helps farms conserve scarce groundwater."
+  },
+  {
+    "path": "record-039.txt",
+    "text": "Rechargeable batteries\n\nLithium ions move between electrodes during charging and discharging. Electrode chemistry affects energy density and cycle life. Thermal management is essential to prevent overheating in electric vehicles."
+  },
+  {
+    "path": "record-040.txt",
+    "text": "French language notes\n\nThe verbs \u00eatre and avoir are common irregular verbs. Adjectives generally agree with nouns in gender and number. Listening to conversation and practicing pronunciation improves spoken fluency."
+  },
+  {
+    "path": "record-041.txt",
+    "text": "Passport renewal checklist\n\nSubmit the expired passport, a recent photograph, and the application fee. Confirm the validity requirements of your destination before booking international travel. Processing times vary by season."
+  },
+  {
+    "path": "record-042.txt",
+    "text": "Meeting notes\n\nThe design team agreed to test a simpler checkout form. Maya owns the prototype and will share it on Friday. Customer interviews revealed confusion about delivery charges before payment."
+  }
+]

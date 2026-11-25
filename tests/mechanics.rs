@@ -1,0 +1,348 @@
+use rove::{
+    ingest::{self, Extracted},
+    model::DIM,
+    search::{self, Candidate, File, Mode, Passage, Request, Snapshot},
+    store,
+};
+use std::path::PathBuf;
+
+fn tokenizer() -> tokenizers::Tokenizer {
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab([("[UNK]".to_owned(), 0)].into_iter().collect())
+        .unk_token("[UNK]".into())
+        .build()
+        .unwrap();
+    let mut t = tokenizers::Tokenizer::new(model);
+    t.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+    t
+}
+fn file(id: i64, path: &str, body: &str) -> File {
+    File {
+        id,
+        path: PathBuf::from(path),
+        lower: path.to_lowercase(),
+        ext: path.rsplit('.').next().unwrap().into(),
+        body: body.into(),
+        size: body.len() as u64,
+        modified: 0,
+        hash: String::new(),
+        stale: false,
+        pages: Vec::new(),
+    }
+}
+fn snapshot() -> Snapshot {
+    let files = vec![
+        file(1, "/docs/a.pdf", "Atlantic convoys protect shipping."),
+        file(2, "/docs/b.txt", "Atlantic convoys protect shipping."),
+        file(3, "/other/c.pdf", "Atlantic convoys protect shipping."),
+    ];
+    let passages = vec![
+        Passage {
+            file: 0,
+            start: 0,
+            end: 10,
+            page: Some(1),
+            page_end: Some(1),
+        },
+        Passage {
+            file: 0,
+            start: 10,
+            end: 20,
+            page: Some(1),
+            page_end: Some(1),
+        },
+        Passage {
+            file: 1,
+            start: 0,
+            end: 10,
+            page: None,
+            page_end: None,
+        },
+        Passage {
+            file: 2,
+            start: 0,
+            end: 10,
+            page: Some(1),
+            page_end: Some(1),
+        },
+    ];
+    let mut vectors = vec![0.; DIM * 4];
+    vectors[0] = 0.9;
+    vectors[DIM] = 1.;
+    vectors[DIM * 2] = 0.8;
+    vectors[DIM * 3] = 0.95;
+    Snapshot {
+        generation: 1,
+        ids: files.iter().enumerate().map(|(i, f)| (f.id, i)).collect(),
+        files,
+        passages,
+        vectors,
+    }
+}
+fn request() -> Request {
+    Request {
+        version: 1,
+        query: "Atlantic".into(),
+        mode: Mode::Hybrid,
+        limit: 1,
+        directory: Some("/docs".into()),
+        file_type: Some("pdf".into()),
+    }
+}
+#[test]
+fn filters_apply_before_top_k_in_every_branch() {
+    let s = snapshot();
+    let mut r = request();
+    r.directory = Some("/other".into());
+    let allowed = s.allowed(&r);
+    assert_eq!(allowed, vec![false, false, true]);
+    let mut q = vec![0.; DIM];
+    q[0] = 1.;
+    let semantic = search::semantic(&s, &q, &allowed, 1);
+    assert_eq!(semantic.len(), 1);
+    assert_eq!(semantic[0].file, 2);
+    assert_eq!(semantic[0].passage, Some(3));
+    assert_eq!(search::names(&s, "pdf", &allowed, 1)[0].file, 2);
+    let temp = tempfile::tempdir().unwrap();
+    let c = store::open(temp.path()).unwrap();
+    for f in &s.files {
+        c.execute(
+            "INSERT INTO fts(rowid,body) VALUES(?1,?2)",
+            rusqlite::params![f.id, f.body],
+        )
+        .unwrap();
+    }
+    let text = search::text(&c, &s, "Atlantic", &allowed, 1).unwrap();
+    assert_eq!(text.len(), 1);
+    assert_eq!(text[0].file, 2);
+}
+#[test]
+fn long_document_cannot_crowd_out_other_files() {
+    let s = snapshot();
+    let mut q = vec![0.; DIM];
+    q[0] = 1.;
+    let hits = search::semantic(&s, &q, &[true, true, true], 3);
+    assert_eq!(
+        hits.iter().map(|h| h.file).collect::<Vec<_>>(),
+        vec![0, 2, 1]
+    );
+}
+#[test]
+fn fusion_deduplicates_each_branch_and_uses_stable_ties() {
+    let c = |file, score| Candidate {
+        file,
+        score,
+        passage: None,
+        range: None,
+    };
+    let branches = vec![
+        ("text", vec![c(1, 4.), c(1, 3.), c(0, 2.)]),
+        ("name", vec![c(0, 100.), c(1, 90.)]),
+    ];
+    let r = search::fuse(&branches, 10);
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].0.file, 0);
+    assert_eq!(r[0].1, vec!["text", "name"]);
+}
+#[test]
+fn literal_phrase_search_crosses_semantic_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = store::open(dir.path()).unwrap();
+    let mut s = snapshot();
+    s.files[0].body = "a distant river crossing near the village".into();
+    c.execute(
+        "INSERT INTO fts(rowid,body) VALUES(1,?1)",
+        [&s.files[0].body],
+    )
+    .unwrap();
+    let r = search::text(&c, &s, "\"river crossing\"", &[true, false, false], 1).unwrap();
+    assert_eq!(r.len(), 1);
+    assert!(
+        search::text(&c, &s, "\"crossing river\"", &[true, false, false], 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+#[test]
+fn invalid_requests_rejected_at_boundary() {
+    let mut r = request();
+    r.version = 2;
+    assert!(r.validate().is_err());
+    r.version = 1;
+    r.limit = 0;
+    assert!(r.validate().is_err());
+    r.limit = 1;
+    r.directory = Some("relative".into());
+    assert!(r.validate().is_err());
+    r.directory = None;
+    r.file_type = Some("pdf OR 1=1".into());
+    assert!(r.validate().is_err());
+}
+#[test]
+fn paragraph_chunks_preserve_unicode_offsets_and_cover_every_token() {
+    let t = tokenizer();
+    let text = (0..1000).map(|i| format!("café{i} ")).collect::<String>();
+    let e = Extracted {
+        text: text.clone(),
+        pages: vec![0, text.len() / 2],
+    };
+    let chunks = ingest::chunk(&t, &e, "Notes").unwrap();
+    assert!(chunks.len() > 3);
+    assert_eq!(chunks.first().unwrap().start, 0);
+    assert_eq!(chunks.last().unwrap().end, text.trim_end().len());
+    for pair in chunks.windows(2) {
+        assert!(pair[1].start < pair[0].end);
+        assert!(pair[1].end > pair[0].end);
+    }
+    for c in chunks {
+        assert!(text.get(c.start..c.end).is_some());
+        assert!(t.encode(c.embedding_text, false).unwrap().len() + 2 <= 512);
+    }
+}
+#[test]
+fn headings_split_unrelated_short_sections() {
+    let t = tokenizer();
+    let e=Extracted{text:"# Education\nPrinceton University computer science\n\n# Experience\nMeta software engineer".into(),pages:vec![]};
+    let chunks = ingest::chunk(&t, &e, "CV").unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert!(!e.text[chunks[0].start..chunks[0].end].contains("Meta"));
+    assert!(e.text[chunks[1].start..chunks[1].end].contains("Meta"));
+}
+#[test]
+fn docx_entities_paragraphs_and_tables_preserve_text() {
+    let xml = r#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Research &amp; development &#233;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Princeton</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+    let text = ingest::docx_text(xml).unwrap();
+    assert!(text.contains("Research & development é\n\n"));
+    assert!(text.contains("Princeton"));
+    assert!(text.contains('\t'));
+}
+#[test]
+fn invalid_vectors_and_incompatible_models_rejected() {
+    assert!(store::decode_vector(&[0; 4]).is_err());
+    let mut v = vec![0.; DIM];
+    v[3] = f32::NAN;
+    assert!(store::decode_vector(&store::vector_bytes(&v)).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let c = store::open(dir.path()).unwrap();
+    store::set(&c, "model", "old").unwrap();
+    assert!(Snapshot::load(&c, "new").is_err());
+}
+#[test]
+fn unix_paths_round_trip_without_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+    let p = PathBuf::from(std::ffi::OsString::from_vec(
+        b"/docs/odd\xff\n.txt".to_vec(),
+    ));
+    assert_eq!(store::from_bytes(store::path_bytes(&p).to_vec()), p);
+}
+#[test]
+fn corruption_and_size_limits_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.pdf");
+    std::fs::write(&path, b"not a PDF").unwrap();
+    assert!(ingest::extract(&path).is_err());
+    let text = dir.path().join("huge.txt");
+    let f = std::fs::File::create(&text).unwrap();
+    f.set_len(ingest::MAX_INPUT + 1).unwrap();
+    assert!(ingest::extract(&text).is_err());
+}
+#[test]
+fn locks_are_exclusive_and_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.lock");
+    let first = rove::daemon::FileLock::acquire(&path).unwrap();
+    assert!(rove::daemon::FileLock::acquire(&path).is_err());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(first);
+    assert!(rove::daemon::FileLock::acquire(&path).is_ok());
+}
+#[test]
+fn schema_and_vector_storage_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = store::open(dir.path()).unwrap();
+    assert_eq!(store::get(&c, "schema").unwrap().as_deref(), Some("1"));
+    let v: Vec<_> = (0..DIM).map(|i| i as f32 / 384.).collect();
+    assert_eq!(store::decode_vector(&store::vector_bytes(&v)).unwrap(), v);
+    store::set(&c, "schema", "999").unwrap();
+    assert!(store::open(dir.path()).is_err());
+}
+#[test]
+fn pdf_pages_and_docx_offsets_are_extractable() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents");
+    let pdf = ingest::extract(&base.join("archive-017.pdf")).unwrap();
+    assert_eq!(pdf.pages.len(), 2);
+    assert!(pdf.text[pdf.pages[1]..].contains("Second World War"));
+    let docx = ingest::extract(&base.join("resume.docx")).unwrap();
+    assert!(docx.text.contains("Princeton University"));
+    assert!(docx.text.contains("Meta"));
+    assert!(docx.pages.is_empty());
+}
+#[test]
+fn fts_excerpt_tracks_case_and_accent_insensitive_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store::open(dir.path()).unwrap();
+    let mut s = snapshot();
+    s.files[0].body = format!("{}Princeton résumé", "intro ".repeat(300));
+    conn.execute(
+        "INSERT INTO fts(rowid,body) VALUES(1,?1)",
+        [&s.files[0].body],
+    )
+    .unwrap();
+    for q in ["princeton", "resume"] {
+        let hits = search::text(&conn, &s, q, &[true, false, false], 1).unwrap();
+        let (a, b) = hits[0].range.unwrap();
+        assert!(a > 1000);
+        assert!(s.files[0].body[a..b].contains("Princeton"));
+    }
+}
+#[test]
+fn function_words_do_not_inject_unrelated_lexical_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store::open(dir.path()).unwrap();
+    let mut s = snapshot();
+    s.files[0].body = "this and that".into();
+    s.files[1].body = "telescope observes stars".into();
+    for f in &s.files[..2] {
+        conn.execute(
+            "INSERT INTO fts(rowid,body) VALUES(?1,?2)",
+            rusqlite::params![f.id, f.body],
+        )
+        .unwrap();
+    }
+    let hits = search::text(&conn, &s, "and telescope", &[true, true, false], 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file, 1);
+    assert_eq!(
+        search::text(&conn, &s, "\"this and that\"", &[true, true, false], 10).unwrap()[0].file,
+        0
+    );
+}
+
+#[test]
+fn source_files_are_extracted_as_utf8_without_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("module.py", "def verify_certificate():\n    return True\n"),
+        (
+            "module.c",
+            "/* certificate verification */\nint verify(void) { return 1; }\n",
+        ),
+        ("module.h", "int verify(void);\n"),
+        (
+            "guide.rst",
+            "Certificates\n============\nVerify certificates before connecting.\n",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        assert!(ingest::supported(&path));
+        assert_eq!(ingest::extract(&path).unwrap().text, text);
+    }
+    let path = dir.path().join("invalid.py");
+    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert!(ingest::extract(&path).is_err());
+}

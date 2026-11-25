@@ -1,0 +1,214 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use rove::{
+    daemon, ingest, model,
+    search::{Mode, Request},
+    store,
+};
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::ffi::OsStringExt,
+    path::PathBuf,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Fast local filename, content, and semantic file search"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    #[arg(long,global=true,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=32))]
+    threads: u8,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    #[arg(value_name = "QUERY")]
+    query: Option<String>,
+    #[arg(long,value_enum,default_value_t=Mode::Hybrid)]
+    mode: Mode,
+    #[arg(long = "in")]
+    directory: Option<PathBuf>,
+    #[arg(long = "type")]
+    file_type: Option<String>,
+    #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u8).range(1..=100))]
+    limit: u8,
+    #[arg(long, conflicts_with = "print0")]
+    json: bool,
+    #[arg(long, conflicts_with = "json")]
+    print0: bool,
+}
+#[derive(Subcommand)]
+enum Cmd {
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
+    },
+    Index {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    Daemon,
+    Status,
+    Bench {
+        #[arg(long, default_value_t = 10000)]
+        chunks: usize,
+        #[arg(long, default_value_t = 200)]
+        runs: usize,
+        #[arg(long)]
+        ipc: bool,
+        #[arg(long)]
+        prepare: bool,
+        #[arg(long)]
+        engine: bool,
+    },
+    Evaluate {
+        #[arg(long)]
+        direct: bool,
+    },
+    #[command(name = "__extract", hide = true)]
+    Extract {
+        path: PathBuf,
+        output: PathBuf,
+    },
+}
+#[derive(Subcommand)]
+enum ModelAction {
+    Fetch,
+}
+fn default_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME unavailable; provide --data-dir")?;
+    Ok(PathBuf::from(home).join("Library/Application Support/Rove"))
+}
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(Cmd::Extract { path, output }) = &cli.command {
+        let extracted = ingest::extract(path)?;
+        fs::write(output, serde_json::to_vec(&extracted)?)?;
+        return Ok(());
+    }
+    let dir = match cli.data_dir {
+        Some(dir) => dir,
+        None => default_dir()?,
+    };
+    let threads = usize::from(cli.threads);
+    match cli.command {
+        Some(Cmd::Model {
+            action: ModelAction::Fetch,
+        }) => {
+            store::private_dir(&dir)?;
+            model::fetch(&dir.join("model"))?;
+            eprintln!("Model ready. Next: rove index PATH...");
+        }
+        Some(Cmd::Index { paths }) => {
+            store::private_dir(&dir)?;
+            let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
+            let mut model = model::Model::load(&dir.join("model"), threads)?;
+            let report = ingest::index(&dir, &paths, &mut model)?;
+            eprintln!("{}", serde_json::to_string_pretty(&report)?);
+            ensure!(
+                report.failures.is_empty(),
+                "{} files failed; successful changes committed; prior contents retained and marked stale",
+                report.failures.len()
+            );
+        }
+        Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
+        Some(Cmd::Status) => {
+            let conn = store::read(&dir)?;
+            let files: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+            let chunks: i64 = conn.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))?;
+            let failures: Vec<String> = {
+                let mut stmt = conn.prepare("SELECT error FROM failures ORDER BY path")?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let roots: Vec<serde_json::Value> = {
+                let mut stmt = conn.prepare("SELECT path,indexed_at FROM roots ORDER BY path")?;
+                stmt.query_map([],|r|{let bytes:Vec<u8>=r.get(0)?;let timestamp:i64=r.get(1)?;Ok(serde_json::json!({"path":store::from_bytes(bytes).to_string_lossy(),"indexed_at_unix":timestamp}))})?.collect::<rusqlite::Result<_>>()?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"version":1,"generation":store::get(&conn,"generation")?,"model":store::get(&conn,"model")?,"files":files,"chunks":chunks,"failures":failures,"roots":roots,"freshness":"Explicit indexing only; rerun rove index to detect changes."})
+                )?
+            );
+        }
+        Some(Cmd::Bench {
+            chunks,
+            runs,
+            ipc,
+            prepare,
+            engine,
+        }) => {
+            if prepare {
+                let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
+                rove::bench::prepare_engine(&dir, chunks, threads)?;
+            } else if ipc || engine {
+                rove::bench::engine_bench(&dir, runs, threads, ipc)?;
+            } else {
+                rove::bench::experiment(&dir, chunks, runs, threads)?;
+            }
+        }
+        Some(Cmd::Evaluate { direct }) => {
+            if direct {
+                rove::bench::quality_direct(&dir, threads)?;
+            } else {
+                rove::bench::quality_engine(&dir, threads)?;
+            }
+        }
+        Some(Cmd::Extract { .. }) => unreachable!(),
+        None => {
+            let query = cli
+                .query
+                .context("provide a query or subcommand; see rove --help")?;
+            let request = Request {
+                version: 1,
+                query,
+                mode: cli.mode,
+                limit: cli.limit.into(),
+                directory: cli.directory.map(|p| p.canonicalize()).transpose()?,
+                file_type: cli
+                    .file_type
+                    .map(|s| s.trim_start_matches('.').to_lowercase()),
+            };
+            let response = daemon::query(&dir, &request)?;
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            if cli.json {
+                serde_json::to_writer(&mut out, &response)?;
+                writeln!(out)?;
+            } else {
+                for hit in response.results {
+                    let path = if let Some(hex) = hit.path_bytes_hex {
+                        let bytes = (0..hex.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+                    } else {
+                        hit.path
+                    };
+                    out.write_all(store::path_bytes(&path))?;
+                    out.write_all(if cli.print0 { b"\0" } else { b"\n" })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(error) = run() {
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return;
+        }
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}

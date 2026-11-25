@@ -1,0 +1,9 @@
+/target/
+/.rove/
+*.sock
+
+/benchmarks/data/
+/benchmarks/results/
+/benchmarks/.venv/
+/benchmarks/__pycache__/
+/.ruff_cache/

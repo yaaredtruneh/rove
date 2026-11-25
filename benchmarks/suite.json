@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "minimum_free_gib": 20,
+  "maximum_data_gib": 8,
+  "datasets": {
+    "scifact": {
+      "kind": "beir",
+      "url": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip",
+      "md5": "5f7d1de60b170fc8027bb7898e2efca1",
+      "expected_documents": 5183,
+      "role": "retrieval pilot",
+      "sha256": "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165"
+    },
+    "fiqa": {
+      "kind": "beir",
+      "url": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/fiqa.zip",
+      "md5": "17918ed23cd04fb15047f73e6c3bd9d9",
+      "expected_documents": 57638,
+      "role": "financial retrieval",
+      "sha256": "32c7df99ed21252fdfb2cf3f5673502a8d245ee0c44c4a133570d92ce2b3ad02"
+    },
+    "trec-covid": {
+      "kind": "beir",
+      "url": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/trec-covid.zip",
+      "md5": "ce62140cb23feb9becf6270d0d1fe6d1",
+      "expected_documents": 171332,
+      "role": "large scientific retrieval",
+      "sha256": "120f42a7864d2214234537733c0d2c6684e42fdfafff2c5eacf98afca6656aa0"
+    },
+    "cpython": {
+      "kind": "github",
+      "repository": "python/cpython",
+      "ref": "v3.13.0",
+      "role": "repository filename and literal search",
+      "sha256": "37c8e18b35e659da6ff4db74caea50ed4170cf66c6d51f97d22e436e338d7b5b",
+      "commit": "60403a5409ff2c3f3b07dd2ca91a7a3e096839c7"
+    },
+    "fastapi": {
+      "kind": "github",
+      "repository": "fastapi/fastapi",
+      "ref": "0.115.0",
+      "role": "small repository control",
+      "sha256": "ac94addd8ce583344039d176b0f22050c6c5a960c8a03dd2697b44a1ad4364a9",
+      "commit": "40e33e492dbf4af6172997f4e3238a32e56cbe26"
+    },
+    "govdocs-000-pdf": {
+      "kind": "govdocs",
+      "url": "https://downloads.digitalcorpora.org/corpora/files/govdocs1/zipfiles/000.zip",
+      "maximum_pdf_files": 200,
+      "maximum_pdf_bytes": 20971520,
+      "role": "native PDF extraction sample; not labeled semantic relevance",
+      "sha256": "7fb4673ac1905a3ed16a9c5780a70c729c3abc575b06c155b7042b91fa5946aa"
+    }
+  }
+}

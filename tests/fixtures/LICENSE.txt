@@ -1,0 +1,4 @@
+All text fixtures, labels, and minimal PDF/DOCX test documents in this directory
+were authored specifically for Rove. They contain fictional people and scenarios
+and are dedicated to the public domain under CC0 1.0.
+They are small functional/retrieval fixtures, not evidence of real-user accuracy.

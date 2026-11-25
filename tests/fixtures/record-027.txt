@@ -1,0 +1,3 @@
+Clinical trial protocol
+
+Participants are randomly assigned to a treatment group or a placebo group. Neither clinicians nor patients know the assignment. Adverse events and changes in blood pressure are recorded at each visit.

@@ -1,0 +1,3 @@
+Software deployment checklist
+
+Run automated tests before releasing the service. Deploy to a small group of servers and monitor error rates. Roll back if latency increases or database migrations fail. Keep credentials out of application logs.

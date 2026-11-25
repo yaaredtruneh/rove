@@ -1,0 +1,3 @@
+Meeting notes
+
+The design team agreed to test a simpler checkout form. Maya owns the prototype and will share it on Friday. Customer interviews revealed confusion about delivery charges before payment.

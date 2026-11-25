@@ -1,0 +1,172 @@
+[
+  {
+    "query": "cv",
+    "expected": "profile.md",
+    "kind": "ambiguous"
+  },
+  {
+    "query": "Princeton",
+    "expected": "profile.md",
+    "kind": "entity"
+  },
+  {
+    "query": "Meta",
+    "expected": "profile.md",
+    "kind": "entity"
+  },
+  {
+    "query": "essay about world war ii",
+    "expected": "paper-017.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "German submarines",
+    "expected": "paper-017.txt",
+    "kind": "entity"
+  },
+  {
+    "query": "how much notice to leave my apartment",
+    "expected": "record-021.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "work confidentiality rules",
+    "expected": "record-022.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "does my house policy cover floods",
+    "expected": "record-023.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "tax documents",
+    "expected": "record-024.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "Acme Studio",
+    "expected": "record-025.txt",
+    "kind": "entity"
+  },
+  {
+    "query": "recovering mobility after knee surgery",
+    "expected": "record-026.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "double blind medical experiment",
+    "expected": "record-027.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "prevent food poisoning",
+    "expected": "record-028.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "baking with fermented starter",
+    "expected": "record-029.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "why coral turns white",
+    "expected": "record-030.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "making city apartments cheaper",
+    "expected": "record-031.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "castles",
+    "expected": "record-032.txt",
+    "kind": "ambiguous"
+  },
+  {
+    "query": "safe release and rollback procedure",
+    "expected": "record-033.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "seeing distant galaxies",
+    "expected": "record-034.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "learning keyboard music",
+    "expected": "record-035.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "commuter train schedule improvements",
+    "expected": "record-036.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "saving for life after work",
+    "expected": "record-037.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "reduce farm water consumption",
+    "expected": "record-038.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "electric car energy storage",
+    "expected": "record-039.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "studying French grammar",
+    "expected": "record-040.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "documents for renewing travel identification",
+    "expected": "record-041.txt",
+    "kind": "paraphrase"
+  },
+  {
+    "query": "who is making the checkout prototype",
+    "expected": "record-042.txt",
+    "kind": "topic"
+  },
+  {
+    "query": "profile.md",
+    "expected": "profile.md",
+    "kind": "name"
+  },
+  {
+    "query": "INV-482",
+    "expected": "record-025.txt",
+    "kind": "entity"
+  },
+  {
+    "query": "Maya",
+    "expected": "record-042.txt",
+    "kind": "entity"
+  },
+  {
+    "query": "repairing a violin bow",
+    "expected": null,
+    "kind": "unrelated"
+  },
+  {
+    "query": "volcano eruption on Venus",
+    "expected": null,
+    "kind": "unrelated"
+  },
+  {
+    "query": "penguin migration tracking",
+    "expected": null,
+    "kind": "unrelated"
+  },
+  {
+    "query": "blueberry pesticide regulations",
+    "expected": null,
+    "kind": "unrelated"
+  }
+]
