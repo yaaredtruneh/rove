@@ -232,6 +232,13 @@ pub fn names(s: &Snapshot, query: &str, allowed: &[bool], k: usize) -> Vec<Candi
     result.truncate(k);
     result
 }
+pub const ENGLISH_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in", "is", "it",
+    "my", "of", "on", "or", "the", "to", "was", "what", "with",
+];
+pub fn is_stopword(word: &str) -> bool {
+    ENGLISH_STOPWORDS.contains(&word.to_lowercase().as_str())
+}
 // Treat user input as literal tokens, never as executable FTS query syntax.
 pub fn fts_query(query: &str) -> String {
     if query.len() > 2 && query.starts_with('"') && query.ends_with('"') {
@@ -240,13 +247,7 @@ pub fn fts_query(query: &str) -> String {
     query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|x| !x.is_empty())
-        .filter(|x| {
-            ![
-                "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in",
-                "is", "it", "my", "of", "on", "or", "the", "to", "was", "what", "with",
-            ]
-            .contains(&x.to_ascii_lowercase().as_str())
-        })
+        .filter(|x| !is_stopword(x))
         .map(|x| format!("\"{}\"", x.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ")

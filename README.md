@@ -7,6 +7,17 @@ on a query, and no network inference or paid service is used.
 This is an English-first macOS prototype. It has no GUI, OCR, cloud integration,
 watcher, automatic daemon startup, or installer.
 
+## Try it
+
+```sh
+scripts/demo.sh        # live search over testdata/demo-home, with preview
+scripts/demo.sh eval   # score the 80 labeled demo-home queries
+```
+
+The demo home is a generated fake home folder (`testdata/build_demo_home.py`). When a
+result feels wrong, add the query and the file you expected to
+`testdata/demo-home.queries.json`. The design and roadmap are in `docs/SPEC.md`.
+
 ## Build and run
 
 Requires Rust 1.92+, Apple command line tools, macOS 14.4+, and `curl` for the explicit

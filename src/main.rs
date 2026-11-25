@@ -50,6 +50,8 @@ enum Cmd {
         paths: Vec<PathBuf>,
     },
     Daemon,
+    /// Interactive search with live results and a preview pane
+    Tui,
     Status,
     Bench {
         #[arg(long, default_value_t = 10000)]
@@ -120,6 +122,7 @@ fn run() -> Result<()> {
             );
         }
         Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
+        Some(Cmd::Tui) => rove::tui::run(&dir, cli.limit.into())?,
         Some(Cmd::Status) => {
             let conn = store::read(&dir)?;
             let files: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;

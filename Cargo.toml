@@ -21,6 +21,7 @@ quick-xml = "0.39"
 libc = "0.2"
 tempfile = "3"
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+ratatui = "0.30.2"
 
 [profile.release]
 lto = "thin"
