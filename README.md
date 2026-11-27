@@ -58,22 +58,31 @@ public test fixtures. To select your own files, run `index` explicitly.
 
 ## Behavior
 
-- Filename matching is case-insensitive substring matching over cached indexed paths;
-  basename matches rank above directory-only matches. All regular-file extensions are
-  eligible, including formats without a content extractor. Directories are not results.
-- Text mode searches extracted text using SQLite FTS5 Unicode word tokenization and
-  BM25. Plain query words are ORed after removing common English function words;
-  a query wrapped in double quotes is a token phrase and preserves all words.
-  This is token search, not ripgrep-compatible regex or arbitrary substring search.
-  In a shell, use `rove '"Second World War"' --mode text`. No FTS operators are
-  executed from unquoted user input. Phrases can cross semantic chunk boundaries.
-- Semantic mode embeds the query locally and uses exact float32 cosine ranking over
-  normalized precomputed passage vectors. There is no calibrated relevance threshold:
-  unrelated queries can still return nearest neighbors. Scores are not confidence.
+- Filename matching splits basenames into case-, accent-, and punctuation-insensitive
+  words ("W-2 2023" → w, 2, 2023; "ZoomInstaller" → zoom, installer). Every query word
+  must match a word exactly, as a prefix ("offer lett"), within one typo ("sourdoguh"),
+  as initials ("vs code"), or the whole name with spaces removed ("zoominstaller").
+  Folder names below the indexed root also count, at lower weight. All regular-file
+  extensions are eligible, including formats without a content extractor. Directories
+  are not results yet.
+- Text mode searches extracted text with BM25 (Tantivy): Unicode words, lowercased,
+  accent-folded, and English-stemmed ("stopped" finds "stop"). Plain query words are
+  ORed after removing common English function words; a query wrapped in double quotes is
+  a phrase and preserves all words. This is token search, not regex or substring search.
+  In a shell, use `rove '"Second World War"' --mode text`. No query operators are
+  executed from user input. Phrases can cross semantic chunk boundaries.
+- Semantic mode embeds the query locally, scans int8-quantized passage vectors, and
+  rescores the best 4×k files exactly in float32 over all of their passages. There is no
+  calibrated relevance threshold: unrelated queries can still return nearest neighbors.
+  Scores are not confidence.
 - Hybrid mode runs filename, text, and semantic branches concurrently, deduplicates
-  files within each branch, then uses reciprocal-rank fusion (k=60). It returns up to
-  `--limit` files, default 10. Each branch contributes up to max(50, 5×limit) unique files.
-  A long document cannot fill that window with its own chunks.
+  files within each branch, then uses weighted reciprocal-rank fusion (k=30). Filename
+  matches weigh 2; text weighs 0.5 for queries of up to three content words, 0.4 for four,
+  and 0.3 for longer ones; semantic weighs 1. It returns up to `--limit` files, default 10.
+  Each branch contributes up to max(50, 5×limit) unique files. A long document cannot fill
+  that window with its own chunks.
+- Excerpts are computed for returned files only: the passage containing the most distinct
+  query terms (ties broken by semantic similarity), starting at a sentence boundary.
 - Directory and extension filters apply before branch top-k. Directories must exist
   when specified by the CLI. File types are case-insensitive, e.g. `--type pdf`.
 - Default stdout contains paths, one per line; names containing newlines require
@@ -106,16 +115,20 @@ These defaults need evaluation on representative selected documents, not just fi
 `index PATH...` explicitly traverses only those roots, without following discovered
 symlinks. Hidden files/directories, `.git`, `node_modules`, `target`, and the active data
 directory are excluded. Root arguments are canonicalized: explicitly selecting a root
-symlink selects its resolved directory. Files are hashed for incremental ingestion;
-unsupported formats use size/mtime metadata without reading their content. Files marked
+symlink selects its resolved directory. A file whose size and modification time are
+unchanged is skipped without being read. Otherwise it is read once and hashed; identical
+content only updates the recorded modification time. Plain-text formats are decoded in
+process; PDF and DOCX parsers run in a bounded subprocess. Unsupported formats use
+size/mtime metadata without reading their content. Files marked
 macOS `SF_DATALESS` remain filename-searchable but their contents are skipped with an
 actionable error. Real cloud-provider behavior has not been validated; select downloaded
 local files for this prototype.
 
 An index run detects additions, changes, renames, and removals in its selected roots.
-It publishes one SQLite transaction; queries pin a committed generation and reload
-in-memory vectors on the next request after a generation changes. That first request
-pays reload latency, disclosed separately from steady-state benchmarks. An unchanged
+It publishes one SQLite transaction, then updates the derived full-text index and
+snapshot file; queries pin a committed generation and remap the snapshot on the next
+request after a generation changes. That first request pays reload latency, disclosed
+separately from steady-state benchmarks. An unchanged
 reindex still updates the freshness timestamp and generation.
 
 Failed extraction preserves prior searchable contents and marks them stale. A newly
@@ -141,11 +154,15 @@ active daemon request bounds concurrent inference; slow clients have read/write 
 - Local model files are checksummed on load. Identity includes model file hashes,
   pooling, dimensions, normalization, and chunker version. Incompatible indexes fail
   clearly; use a fresh data directory and rebuild. No vectors from different models mix.
-- SQLite stores metadata, full document text, FTS, and vector blobs. The daemon loads
-  a contiguous exact-search vector array and metadata/text into memory. ARM64 exact
-  lookup uses NEON dot products; minor floating-point rounding differs from scalar sums. 100k vectors
-  alone occupy 153.6 MB; full daemon memory is higher. Cold startup differs from warm
-  CLI latency. The local socket directory is private and peers must have the current UID.
+- SQLite (`index.sqlite3`) is the source of truth: metadata, extracted text, and vectors.
+  Two indexes are derived from it and rebuilt automatically when they do not match the
+  current generation: `text/` (Tantivy BM25) and `snapshot.bin` (file metadata, chunk
+  offsets, float32 vectors, int8 codes). The daemon memory-maps `snapshot.bin` instead of
+  copying vectors onto its heap, and never loads document text: excerpts read the
+  returned files' text from SQLite. At 171k files / 248k chunks the daemon's physical
+  footprint is about 290 MB (842 MB before memory-mapping), plus reclaimable mapped pages.
+  ARM64 scans use NEON. Cold startup differs from warm CLI latency. The local socket
+  directory is private and peers must have the current UID.
 
 ## Tests and reproducible benchmarks
 
@@ -176,7 +193,7 @@ Repeat `--prepare --chunks 10000` and `bench --ipc` for 10k. Preparation refuses
 a non-benchmark index. Generated passages differ in topic, wording, site, year, and numerical
 observations; they are artificial performance inputs, not retrieval-quality evidence.
 The benchmark includes both topic queries and filename queries whose common terms also
-exercise FTS. Each mode/transport has 16 warmups and at least 200 measured searches, with
+exercise full-text search. Each mode/transport has 16 warmups and at least 200 measured searches, with
 p50/p95/p99 stage timings. Concurrent branch durations are not added together. CLI-process
 timing includes process startup, transport, engine work, serialization, and output capture.
 
@@ -191,7 +208,7 @@ rove --data-dir /tmp/rove-quality evaluate > quality.json
 The labels contain 30 positive queries plus four unrelated queries, with per-query
 outcomes and excerpts for name/text/semantic/hybrid. The fixtures are authored CC0 test
 material. The initial direct experiment (`evaluate --direct`) uses a simple token-overlap
-baseline; the final evaluation uses the real FTS and fusion engine. Do not equate fixture
+baseline; the final evaluation uses the real full-text and fusion engine. Do not equate fixture
 success with real-world retrieval accuracy or an absence of irrelevant suggestions.
 
 The proposed warm hybrid p95 ≤100 ms at 100k chunks is a design goal, not a universal
@@ -203,7 +220,7 @@ loads may benefit from the OS disk cache; these are not reboot-cold disk measure
 
 - [BGE model and query conventions](https://huggingface.co/BAAI/bge-small-en-v1.5)
 - [FastEmbed Rust](https://docs.rs/fastembed/7.6.1/fastembed/)
-- [SQLite FTS5](https://sqlite.org/fts5.html)
+- [Tantivy](https://github.com/quickwit-oss/tantivy)
 
 ## Real-corpus comparison suite
 

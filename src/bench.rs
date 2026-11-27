@@ -267,7 +267,6 @@ pub fn prepare_engine(dir: &Path, n: usize, threads: usize) -> Result<()> {
         let mut file=tx.prepare("INSERT INTO files(id,path,display_path,ext,hash,size,modified,body,pages) VALUES(?1,?2,?3,'txt',?4,?5,0,?6,'[]')")?;
         let mut chunk =
             tx.prepare("INSERT INTO chunks(file_id,start,end,vector) VALUES(?1,0,?2,?3)")?;
-        let mut fts = tx.prepare("INSERT INTO fts(rowid,body) VALUES(?1,?2)")?;
         for i in 0..n {
             let id = (i + 1) as i64;
             let body = generated(i);
@@ -285,7 +284,6 @@ pub fn prepare_engine(dir: &Path, n: usize, threads: usize) -> Result<()> {
                 body.len() as i64,
                 &bytes[i * DIM * 4..(i + 1) * DIM * 4]
             ])?;
-            fts.execute(params![id, body])?;
         }
     }
     store::set(&tx, "model", &model.identity)?;

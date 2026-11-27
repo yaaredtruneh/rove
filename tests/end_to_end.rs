@@ -220,7 +220,21 @@ fn real_model_cli_ipc_and_incremental_lifecycle() {
             .contains("wildlife corridors")
     );
     let indexed_generation = response.generation;
-    success(command(&data, &["index", root.to_str().unwrap()]));
+    let report = |out: &std::process::Output| -> serde_json::Value {
+        serde_json::from_slice(&out.stderr).unwrap()
+    };
+    let unchanged = report(&success(command(&data, &["index", root.to_str().unwrap()])));
+    assert_eq!(unchanged["updated"], 0);
+    // A new modification time with identical bytes is recorded, not re-extracted.
+    let long = fs::File::options()
+        .write(true)
+        .open(root.join("long.txt"))
+        .unwrap();
+    long.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    let touched = report(&success(command(&data, &["index", root.to_str().unwrap()])));
+    assert_eq!(touched["updated"], 0);
+    assert_eq!(touched["unchanged"], unchanged["unchanged"]);
     let status = success(command(&data, &["status"]));
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["files"], 5);

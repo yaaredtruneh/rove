@@ -1,4 +1,5 @@
 use rove::{
+    fulltext::FullText,
     ingest::{self, Extracted},
     model::DIM,
     search::{self, Candidate, File, Mode, Passage, Request, Snapshot},
@@ -16,14 +17,12 @@ fn tokenizer() -> tokenizers::Tokenizer {
     t.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
     t
 }
-fn file(id: i64, path: &str, body: &str) -> File {
+fn file(id: i64, path: &str) -> File {
     File {
         id,
         path: PathBuf::from(path),
-        lower: path.to_lowercase(),
         ext: path.rsplit('.').next().unwrap().into(),
-        body: body.into(),
-        size: body.len() as u64,
+        size: 0,
         modified: 0,
         hash: String::new(),
         stale: false,
@@ -32,9 +31,9 @@ fn file(id: i64, path: &str, body: &str) -> File {
 }
 fn snapshot() -> Snapshot {
     let files = vec![
-        file(1, "/docs/a.pdf", "Atlantic convoys protect shipping."),
-        file(2, "/docs/b.txt", "Atlantic convoys protect shipping."),
-        file(3, "/other/c.pdf", "Atlantic convoys protect shipping."),
+        file(1, "/docs/a.pdf"),
+        file(2, "/docs/b.txt"),
+        file(3, "/other/c.pdf"),
     ];
     let passages = vec![
         Passage {
@@ -71,13 +70,7 @@ fn snapshot() -> Snapshot {
     vectors[DIM] = 1.;
     vectors[DIM * 2] = 0.8;
     vectors[DIM * 3] = 0.95;
-    Snapshot {
-        generation: 1,
-        ids: files.iter().enumerate().map(|(i, f)| (f.id, i)).collect(),
-        files,
-        passages,
-        vectors,
-    }
+    Snapshot::new(1, files, passages, vectors.into(), vec!["/".into()])
 }
 fn request() -> Request {
     Request {
@@ -104,15 +97,10 @@ fn filters_apply_before_top_k_in_every_branch() {
     assert_eq!(semantic[0].passage, Some(3));
     assert_eq!(search::names(&s, "pdf", &allowed, 1)[0].file, 2);
     let temp = tempfile::tempdir().unwrap();
-    let c = store::open(temp.path()).unwrap();
-    for f in &s.files {
-        c.execute(
-            "INSERT INTO fts(rowid,body) VALUES(?1,?2)",
-            rusqlite::params![f.id, f.body],
-        )
-        .unwrap();
-    }
-    let text = search::text(&c, &s, "Atlantic", &allowed, 1).unwrap();
+    let ft = FullText::open_or_create(temp.path()).unwrap();
+    let body = "Atlantic convoys protect shipping.";
+    ft.replace(&[(1, body), (2, body), (3, body)], "k").unwrap();
+    let text = search::text(&ft, &s, "Atlantic", &allowed, 1).unwrap();
     assert_eq!(text.len(), 1);
     assert_eq!(text[0].file, 2);
 }
@@ -133,13 +121,12 @@ fn fusion_deduplicates_each_branch_and_uses_stable_ties() {
         file,
         score,
         passage: None,
-        range: None,
     };
     let branches = vec![
         ("text", vec![c(1, 4.), c(1, 3.), c(0, 2.)]),
         ("name", vec![c(0, 100.), c(1, 90.)]),
     ];
-    let r = search::fuse(&branches, 10);
+    let r = search::fuse(&branches, 2, 10);
     assert_eq!(r.len(), 2);
     assert_eq!(r[0].0.file, 0);
     assert_eq!(r[0].1, vec!["text", "name"]);
@@ -147,18 +134,14 @@ fn fusion_deduplicates_each_branch_and_uses_stable_ties() {
 #[test]
 fn literal_phrase_search_crosses_semantic_boundaries() {
     let dir = tempfile::tempdir().unwrap();
-    let c = store::open(dir.path()).unwrap();
-    let mut s = snapshot();
-    s.files[0].body = "a distant river crossing near the village".into();
-    c.execute(
-        "INSERT INTO fts(rowid,body) VALUES(1,?1)",
-        [&s.files[0].body],
-    )
-    .unwrap();
-    let r = search::text(&c, &s, "\"river crossing\"", &[true, false, false], 1).unwrap();
+    let ft = FullText::open_or_create(dir.path()).unwrap();
+    let s = snapshot();
+    ft.replace(&[(1, "a distant river crossing near the village")], "k")
+        .unwrap();
+    let r = search::text(&ft, &s, "\"river crossing\"", &[true, false, false], 1).unwrap();
     assert_eq!(r.len(), 1);
     assert!(
-        search::text(&c, &s, "\"crossing river\"", &[true, false, false], 1)
+        search::text(&ft, &s, "\"crossing river\"", &[true, false, false], 1)
             .unwrap()
             .is_empty()
     );
@@ -282,42 +265,20 @@ fn pdf_pages_and_docx_offsets_are_extractable() {
     assert!(docx.pages.is_empty());
 }
 #[test]
-fn fts_excerpt_tracks_case_and_accent_insensitive_matches() {
-    let dir = tempfile::tempdir().unwrap();
-    let conn = store::open(dir.path()).unwrap();
-    let mut s = snapshot();
-    s.files[0].body = format!("{}Princeton résumé", "intro ".repeat(300));
-    conn.execute(
-        "INSERT INTO fts(rowid,body) VALUES(1,?1)",
-        [&s.files[0].body],
-    )
-    .unwrap();
-    for q in ["princeton", "resume"] {
-        let hits = search::text(&conn, &s, q, &[true, false, false], 1).unwrap();
-        let (a, b) = hits[0].range.unwrap();
-        assert!(a > 1000);
-        assert!(s.files[0].body[a..b].contains("Princeton"));
-    }
-}
-#[test]
 fn function_words_do_not_inject_unrelated_lexical_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = store::open(dir.path()).unwrap();
-    let mut s = snapshot();
-    s.files[0].body = "this and that".into();
-    s.files[1].body = "telescope observes stars".into();
-    for f in &s.files[..2] {
-        conn.execute(
-            "INSERT INTO fts(rowid,body) VALUES(?1,?2)",
-            rusqlite::params![f.id, f.body],
-        )
-        .unwrap();
-    }
-    let hits = search::text(&conn, &s, "and telescope", &[true, true, false], 10).unwrap();
+    let ft = FullText::open_or_create(dir.path()).unwrap();
+    let s = snapshot();
+    ft.replace(
+        &[(1, "this and that"), (2, "telescope observes stars")],
+        "k",
+    )
+    .unwrap();
+    let hits = search::text(&ft, &s, "and telescope", &[true, true, false], 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].file, 1);
     assert_eq!(
-        search::text(&conn, &s, "\"this and that\"", &[true, true, false], 10).unwrap()[0].file,
+        search::text(&ft, &s, "\"this and that\"", &[true, true, false], 10).unwrap()[0].file,
         0
     );
 }

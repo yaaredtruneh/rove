@@ -71,7 +71,9 @@ All front ends are thin clients of the daemon and never shell out to the CLI:
    names/apps; longer natural-language queries lean towards semantic.
 3. **Branches** run concurrently over one pinned snapshot:
    - `apps`: installed `.app` bundles (name, display name, aliases), frequency-ranked.
-   - `names`: fuzzy match over basenames (in-memory, `nucleo`-style scoring), path as a tiebreak.
+   - `names`: word index over basenames (case, accent, punctuation, and camelCase
+     insensitive): exact, prefix, one-typo, initials, and spaces-removed matches; folder
+     names below the root at lower weight. Every query word must match.
    - `bm25`: Tantivy, language-aware analyzers (see §7).
    - `semantic`: exact scan over int8 vectors, f32 rescore of the top candidates, max per file.
 4. **Fuse.** Weighted reciprocal-rank fusion per branch, plus priors: recency
@@ -107,6 +109,23 @@ key. Most are **soft signals that boost**, not hard filters, because memory is f
 The query parser extracts these from free text ("PDF Sam sent me last week" → type pdf,
 person Sam, date range), leaves the rest as content terms, and shows what it understood
 as chips in the UI so the user can see and remove them.
+
+### Learning from use
+
+Each Rove gets better for its user, entirely on the device:
+
+- **Signals**: the result opened after each query, dwell, reformulations (a query
+  rephrased before the right file was found), and results skipped.
+- **Query memory**: a query that led to a file boosts that file for the same or a similar
+  query next time ("cv" → the 2024 CV). The cheapest and strongest personal signal.
+- **Personal vocabulary**: aliases learned from use ("the cabin" → a folder, "Lola" → a
+  person), proposed as chips the user can confirm.
+- **Ranking**: fusion weights and priors become a small learning-to-rank model over
+  branch ranks, recency, frequency, and location, trained locally on these signals.
+- **Proof**: history doubles as a private eval set, so a ranking change is kept only if
+  it improves this user's own past searches.
+
+History never leaves the machine and is cleared with the index.
 
 ## 5. Indexing
 
@@ -198,6 +217,18 @@ separate cache.
 
 ## 6. Storage
 
+Today (after Phase 0b): SQLite (`index.sqlite3`) is the source of truth for metadata,
+extracted text, and vectors. Two indexes are derived from it, each recording the key of
+the generation it reflects (format version, schema, model identity, generation, maximum
+row IDs); a reader that finds a different key rebuilds it from SQLite:
+
+- `text/`: Tantivy BM25 over extracted text, updated incrementally by `rove index`.
+- `snapshot.bin`: file metadata, chunk offsets, f32 vectors, int8 codes, and scales for
+  one generation, memory-mapped by the daemon. Rewritten whole on every publish, which
+  costs O(index); append-only segments replace it with the watcher (Phase 2).
+
+The target layout:
+
 - **SQLite**: files, apps, roots, failures, usage (open counts, last opened), meta.
 - **Tantivy**: full text with offsets and per-language fields. Replaces FTS5.
 - **Vectors**: append-only segment files of `[int8; D]` plus a per-vector scale, and f32
@@ -208,6 +239,29 @@ separate cache.
 - Every derived artifact records the identity of what produced it (extractor version,
   chunker version, model id + file hashes). A mismatch triggers background re-derivation,
   not a hard failure.
+
+### Memory (8–16 GB laptops)
+
+The index is not "in RAM" in the sense of being copied onto the daemon's heap. The daemon
+holds the model and compact metadata; vectors and full text are memory-mapped files that
+the OS keeps in its page cache while they are used and drops under memory pressure
+(clean pages are free to evict and re-read).
+
+| Part | Size | Where |
+|---|---|---|
+| Embedding model and runtime | ~150 MB | Heap |
+| File metadata, chunk offsets, name index | ~0.6 KB per file | Heap |
+| int8 vectors (scanned every query) | 388 B per chunk: 96 MB at 248k chunks | Mapped |
+| f32 vectors (rescoring a few hundred) | 1.5 KB per chunk, mostly untouched | Mapped |
+| Full-text index | ~0.35 KB per file | Mapped |
+| Extracted text | not loaded; read for returned results only | SQLite |
+
+Measured at 171k files / 248k chunks (M2, 8 GB): physical footprint 289 MB, down from
+842 MB when vectors and all text were loaded onto the heap. Next steps toward the
+§2 budget: load the model lazily and unload it after idle minutes; move f32 vectors to a
+separate file; compact paths and hashes. Under heavy memory pressure (Chrome, an IDE,
+and Rove on 8 GB) evicted vector pages add page-in latency to the next queries; this is
+measured as its own condition.
 
 ## 7. Languages (English first, extensible)
 
@@ -224,7 +278,7 @@ Adding a language means adding data and a registry entry, not changing the engin
 - **BM25**: one Tantivy field per supported language plus a neutral field. A query searches
   the neutral field and the fields of its likely languages.
 - **Stopwords** live in per-language data files, not in code. (Today they are a hard-coded
-  English list in `fts_query`.)
+  English list in `search.rs`, and the full-text analyzer uses Tantivy's English stemmer.)
 - **Embeddings**: an `Embedder` trait with `id()`, `dim()`, `embed_query()`, and
   `embed_passages()`. Query/passage prefixes are part of the embedder, not the engine.
   The vector store is keyed by embedder id, so a multilingual model can be added as a
@@ -260,6 +314,12 @@ Adding a language means adding data and a registry entry, not changing the engin
 
 Vectors hold no text. The preview reads the stored extracted text (or the original
 file) and uses the chunk's byte offsets and page to position and highlight it.
+
+Why not just open the file path? The Mac app does, for display: it renders the original
+PDF or document from its path. But match offsets refer to the extracted text, and
+re-extracting a PDF on every keystroke is slow and can differ from what was indexed, so
+positions and highlights always come from the stored extracted text, mapped onto the
+rendered page. The terminal shows the stored text directly.
 
 - **Scrolling**: the preview requests the full extracted text (or a page window) on
   demand and opens at the match; PgUp/PgDn and the mouse wheel scroll the whole document.
@@ -332,6 +392,13 @@ time) and runs out of process when it parses untrusted binary formats.
     nomic-embed-text-v1.5, multilingual-e5-small, and a static Model2Vec model. The demo
     suite must grow to a few hundred queries to separate good models reliably.
   - Gate: no metric regression beyond a set tolerance; hybrid ≥ best single branch.
+  - *Fusion tuning*: `benchmarks/tune_fusion.py` fetches each branch's top 50 once per
+    query and sweeps weights offline against BEIR; the demo suite is swept with the same
+    candidates. Weights change only when both improve or hold.
+- **Measurement conditions**: fanless laptops throttle under sustained load (query
+  embedding went from 11 to 15 ms over minutes of benchmarking on the M2 Air), so
+  latency comparisons run old and new builds interleaved on the same machine state, and
+  reports include load average and memory pressure.
 - **Latency**: microbenchmarks (criterion/divan; CodSpeed-style regression tracking) and
   the end-to-end socket/CLI harness at 10k/100k/1M chunks, p50/p95/p99, reported with hardware.
 - **Scale**: synthetic 1M-file trees for crawl, watcher catch-up, and memory.
@@ -428,11 +495,35 @@ Done: demo home corpus and labeled suite, `rove evaluate --queries`, `rove tui` 
 preview, history, and mode switching; `rove` as a single command with an auto-started
 daemon.
 
+Phase 0b results (M2, 8 GB; TREC-COVID is 171k files / 248k chunks):
+
+| Measure | Before | After |
+|---|---|---|
+| Hybrid nDCG@10, SciFact / FiQA / TREC-COVID | 0.710 / 0.348 / 0.716 | 0.722 / 0.390 / 0.771 |
+| Hybrid ≥ best branch on all three | No (FiQA, TREC-COVID) | Yes (+0.026 / +0.008 / +0.011) |
+| Text branch nDCG@10, same order | 0.668 / 0.231 / 0.568 | 0.688 / 0.252 / 0.638 |
+| Demo home hybrid S@1 / S@3 / highlights | 0.89 / 0.94 / 38 of 41 | 0.95 / 0.99 / 40 of 41 |
+| Daemon cold start, TREC-COVID | 13.9 s | 0.7–1.1 s |
+| Physical footprint, TREC-COVID | 842 MB | 289 MB |
+| Text branch p50, TREC-COVID | 42 ms | 1–4 ms |
+| Vector scan p50, TREC-COVID | 12 ms | 5–7 ms |
+
+Done in 0b: Tantivy BM25 with English stemming (brought forward from 1b, because SQLite
+FTS5 alone took 42 ms on long questions); memory-mapped snapshot with int8 scan and f32
+rescoring (brought forward); filename word index with prefix, typo, initials, and
+compact matching; excerpts for returned files only, at sentence starts; no text in RAM;
+size and mtime checked before reading; in-process plain-text extraction; length-aware
+fusion weights. Not met: hybrid p95 ≤ 30 ms on TREC-COVID. Engine work other than query
+embedding is 3–8 ms, but CPU embedding takes 7–18 ms depending on thermal state, and p95
+reached 46 ms under memory pressure. CoreML embedding and the query-embedding cache
+(Phase 1b) are the next levers. Remaining demo misses need answer-passage selection
+(a reranker), not retrieval: "why did the robots stop reporting position" finds the
+right file but shows the summary instead of the cause.
+
 | Phase | Scope | Exit criteria | Estimate |
 |---|---|---|---|
-| 0b | Fix measured bottlenecks: snippets only for final results; basename index with punctuation-insensitive and fuzzy matching; mmap vectors; no bodies in RAM; read files once; mtime before hash; tuned fusion weights; sentence-level preview highlights | Hybrid ≥ best branch on all 3 BEIR sets; hybrid p95 ≤ 30 ms and cold start ≤ 1 s at 171k files; demo-home misses fixed | 1 week |
 | 1a | Apps as results; query parser with type words and filters; more text formats | App and filter queries in the demo suite pass | 1 week |
-| 1b | Workspace split; Tantivy; language registry and `Embedder` trait; embedding model comparison; streaming IPC with cancel; pipelined parallel indexer with batched commits; CoreML embedding | §2 latency targets at 1M chunks; model comparison report | 3–5 weeks |
+| 1b | CoreML embedding and query-embedding cache (the largest remaining latency); workspace split; language registry and `Embedder` trait; embedding model comparison; streaming IPC with cancel; pipelined parallel indexer with batched commits; answer-passage reranker for questions | §2 latency targets at 1M chunks; hybrid p95 ≤ 30 ms at 171k files; model comparison report | 3–5 weeks |
 | 1c | Search signals: dates, locations, document classes, download source, Finder tags, open history | Date and "kind of document" queries in the demo suite pass | 1–2 weeks |
 | 1d | Agent interfaces: `rove read`, agent skill file, `rove mcp`; proof-of-concept tasks as evals | Two agent demos work end to end in Claude and Codex | 1 week |
 | 2 | launchd daemon; FSEvents watcher; tiered whole-home indexing; power awareness; first-run setup and settings (TUI + commands); installer (cargo-dist, curl, Homebrew) | Fresh install: names searchable in < 60 s; edits searchable within seconds | 3–4 weeks |

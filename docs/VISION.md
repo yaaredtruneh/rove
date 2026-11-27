@@ -127,20 +127,27 @@ software that knows your stuff. Recent dedicated AI gadgets struggled for this r
 
 New ideas go here with a date, even half-formed ones.
 
-- 2026-11-27 — **Expense autopilot**: receipts matched to card charges and filed in
+- 2026-11-24 — **Expense autopilot**: receipts matched to card charges and filed in
   Ramp (or Brex, Expensify) automatically; the first act-on-your-files demo.
-- 2026-11-27 — **Personal form filler**: any web form or PDF form filled from your
+- 2026-11-24 — **Personal form filler**: any web form or PDF form filled from your
   documents, every field cited.
-- 2026-11-27 — **Query chips**: the search box shows what it understood (type, date,
+- 2026-11-24 — **Query chips**: the search box shows what it understood (type, date,
   person) as removable chips; makes voice and natural language predictable.
-- 2026-11-27 — **Private eval from history**: use each user's own history as an
+- 2026-11-24 — **Private eval from history**: use each user's own history as an
   automatic, on-device test set for ranking changes.
-- 2026-11-27 — **Answer first**: for questions, show the answering sentence above the
+- 2026-11-24 — **Answer first**: for questions, show the answering sentence above the
   results, with the document underneath.
-- 2026-11-27 — **Rove for coding agents**: semantic code search in the agent's workspace
+- 2026-11-24 — **Rove for coding agents**: semantic code search in the agent's workspace
   as a faster alternative to repeated grep.
-- 2026-11-27 — **Home index box**: an always-on Mac mini holding your files and index,
+- 2026-11-24 — **Home index box**: an always-on Mac mini holding your files and index,
   reachable from the phone and cloud agents.
-- 2026-11-27 — **Contextual chunks**: a small local model writes a one-line context for
+- 2026-11-24 — **Contextual chunks**: a small local model writes a one-line context for
   each chunk ("Lease, termination section") before embedding; run in the background
   on important documents only.
+- 2026-11-24 — **Find the answer, not just the file**: a small reranker picks the
+  passage that answers a "why" or "how" question; retrieval already finds the right
+  file, the highlight is what misses.
+- 2026-11-24 — **Sleep when idle**: unload the embedding model after a few idle minutes
+  and reload it on the first keystroke, so Rove costs almost nothing when unused.
+- 2026-11-24 — **Instant as you type**: cache query embeddings and start filename
+  results first, so each keystroke feels immediate even before semantic results land.

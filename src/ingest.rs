@@ -61,16 +61,32 @@ fn local_metadata(path: &Path) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
+/// Formats decoded directly from their bytes; parsers for the rest run in a subprocess.
+pub fn plain(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "txt" | "md" | "markdown" | "py" | "rst" | "c" | "h"
+    )
+}
+pub fn plain_text(bytes: Vec<u8>) -> Result<Extracted> {
+    let text = String::from_utf8(bytes).context("text is not valid UTF-8")?;
+    ensure!(text.len() <= MAX_TEXT, "extracted text exceeds 8 MiB");
+    ensure!(!text.trim().is_empty(), "no extractable text");
+    Ok(Extracted {
+        text,
+        pages: Vec::new(),
+    })
+}
 pub fn extract(path: &Path) -> Result<Extracted> {
     ensure!(
         local_metadata(path)?.len() <= MAX_INPUT,
         "input exceeds 20 MiB extraction limit"
     );
+    if plain(path) {
+        return plain_text(fs::read(path)?);
+    }
     let mut pages = Vec::new();
     let text = match extension(path).as_str() {
-        "txt" | "md" | "markdown" | "py" | "rst" | "c" | "h" => {
-            fs::read_to_string(path).context("text is not valid UTF-8")?
-        }
         "pdf" => {
             let extracted =
                 pdf_extract::extract_text_by_pages(path).context("PDF text extraction failed")?;
@@ -329,6 +345,7 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
     let mut failed = Vec::new();
+    let mut touched = Vec::new();
     let mut old = Vec::new();
     {
         let mut stmt = conn.prepare("SELECT path FROM files")?;
@@ -372,42 +389,54 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
                 let size = meta.len();
                 let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as u64;
                 let is_supported = supported(&path);
-                // Unsupported files remain discoverable by indexed filename without reading content.
-                let hash = if is_supported {
-                    ensure!(size <= MAX_INPUT, "input exceeds 20 MiB");
-                    blake3::hash(&fs::read(&path)?).to_hex().to_string()
-                } else {
-                    format!("metadata:{size}:{modified}")
-                };
-                let prior: Option<String> = conn
-                    .query_row(
-                        "SELECT hash FROM files WHERE path=?1 AND modified=?2",
-                        params![store::path_bytes(&path), i64::try_from(modified)?],
-                        |r| r.get(0),
-                    )
+                let prior: Option<(String, i64, i64, bool)> = conn
+                    .prepare_cached("SELECT hash,size,modified,EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path) FROM files WHERE path=?1")?
+                    .query_row([store::path_bytes(&path)], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
                     .optional()?;
-                let has_failure: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM failures WHERE path=?1)",
-                    [store::path_bytes(&path)],
-                    |r| r.get(0),
-                )?;
-                if prior.as_deref() == Some(&hash) && !has_failure {
+                // Same size and modification time: trust it without reading the file.
+                if let Some((_, s, m, false)) = &prior
+                    && *s == i64::try_from(size)?
+                    && *m == i64::try_from(modified)?
+                {
                     return Ok(None);
                 }
-                let body = if is_supported {
-                    extract_bounded(&path, dir)?
+                // Unsupported files remain discoverable by indexed filename without reading content.
+                let bytes = if is_supported {
+                    ensure!(size <= MAX_INPUT, "input exceeds 20 MiB");
+                    Some(fs::read(&path)?)
                 } else {
-                    Extracted {
+                    None
+                };
+                let hash = match &bytes {
+                    Some(b) => blake3::hash(b).to_hex().to_string(),
+                    None => format!("metadata:{size}:{modified}"),
+                };
+                if let Some((h, _, _, false)) = &prior
+                    && *h == hash
+                {
+                    touched.push((path.clone(), size, modified));
+                    return Ok(None);
+                }
+                let body = match bytes {
+                    Some(b) if plain(&path) => plain_text(b)?,
+                    Some(_) => {
+                        let body = extract_bounded(&path, dir)?;
+                        let after = local_metadata(&path)?;
+                        ensure!(
+                            after.len() == size
+                                && after.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as u64
+                                    == modified,
+                            "file changed during extraction; retry indexing"
+                        );
+                        body
+                    }
+                    None => Extracted {
                         text: String::new(),
                         pages: Vec::new(),
-                    }
+                    },
                 };
-                if is_supported {
-                    ensure!(
-                        blake3::hash(&fs::read(&path)?).to_hex().as_str() == hash,
-                        "file changed during extraction; retry indexing"
-                    );
-                }
                 let title = body
                     .text
                     .lines()
@@ -471,6 +500,9 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
         "index changed during preparation; retry indexing"
     );
     let generation = current_generation.parse::<u64>()?;
+    let before = crate::snapshot::key(&tx, &model.identity)?;
+    let mut updated = Vec::new();
+    let mut removed = Vec::new();
     for p in pending {
         tx.execute("INSERT INTO files(path,display_path,ext,hash,size,modified,body,pages) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(path) DO UPDATE SET display_path=excluded.display_path,ext=excluded.ext,hash=excluded.hash,size=excluded.size,modified=excluded.modified,body=excluded.body,pages=excluded.pages",params![store::path_bytes(&p.path),p.path.to_string_lossy(),extension(&p.path),p.hash,i64::try_from(p.size)?,i64::try_from(p.modified)?,p.body.text,serde_json::to_string(&p.body.pages)?])?;
         let id: i64 = tx.query_row(
@@ -479,13 +511,6 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
             |r| r.get(0),
         )?;
         tx.execute("DELETE FROM chunks WHERE file_id=?1", [id])?;
-        tx.execute("DELETE FROM fts WHERE rowid=?1", [id])?;
-        if !p.body.text.is_empty() {
-            tx.execute(
-                "INSERT INTO fts(rowid,body) VALUES(?1,?2)",
-                params![id, p.body.text],
-            )?;
-        }
         for (c, v) in p.chunks.into_iter().zip(p.vectors) {
             tx.execute("INSERT INTO chunks(file_id,start,end,page,page_end,vector) VALUES(?1,?2,?3,?4,?5,?6)",params![id,c.start as i64,c.end as i64,c.page,c.page_end,store::vector_bytes(&v)])?;
         }
@@ -493,7 +518,18 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
             "DELETE FROM failures WHERE path=?1",
             [store::path_bytes(&p.path)],
         )?;
+        updated.push((id, p.body.text));
         report.updated += 1;
+    }
+    for (path, size, modified) in touched {
+        tx.execute(
+            "UPDATE files SET size=?2,modified=?3 WHERE path=?1",
+            params![
+                store::path_bytes(&path),
+                i64::try_from(size)?,
+                i64::try_from(modified)?
+            ],
+        )?;
     }
     for (path, error) in failed {
         let meta = fs::symlink_metadata(&path).ok();
@@ -507,10 +543,14 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
     }
     for path in old {
         if roots.iter().any(|r| path.starts_with(r)) && !seen.contains(&path) {
-            tx.execute(
-                "DELETE FROM fts WHERE rowid=(SELECT id FROM files WHERE path=?1)",
-                [store::path_bytes(&path)],
-            )?;
+            let id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM files WHERE path=?1",
+                    [store::path_bytes(&path)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            removed.extend(id);
             tx.execute(
                 "DELETE FROM files WHERE path=?1",
                 [store::path_bytes(&path)],
@@ -541,7 +581,13 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
     report.generation = generation + 1;
     store::set(&tx, "model", &model.identity)?;
     store::set(&tx, "generation", &report.generation.to_string())?;
+    let after = crate::snapshot::key(&tx, &model.identity)?;
     tx.commit()?;
+    drop(conn);
+    let reader = store::read(dir)?;
+    crate::fulltext::FullText::open_or_create(dir)?
+        .apply(&reader, &before, &after, &updated, &removed)?;
+    crate::snapshot::refresh(dir, &model.identity)?;
     report.elapsed_ms = crate::bench::elapsed(started);
     Ok(report)
 }

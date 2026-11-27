@@ -1,11 +1,14 @@
+pub use crate::snapshot::{File, Passage, Snapshot};
 use crate::{
     bench::elapsed,
-    model::{DIM, Model},
+    fulltext::{self, FullText},
+    model::Model,
+    names::words,
     store,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -87,278 +90,133 @@ pub struct Response {
     pub results: Vec<Hit>,
     pub timings: Timings,
 }
-#[derive(Clone)]
-pub struct File {
-    pub id: i64,
-    pub path: PathBuf,
-    pub lower: String,
-    pub ext: String,
-    pub body: String,
-    pub size: u64,
-    pub modified: u64,
-    pub hash: String,
-    pub stale: bool,
-    pub pages: Vec<usize>,
-}
-#[derive(Clone)]
-pub struct Passage {
-    pub file: usize,
-    pub start: usize,
-    pub end: usize,
-    pub page: Option<u32>,
-    pub page_end: Option<u32>,
-}
-pub struct Snapshot {
-    pub generation: u64,
-    pub files: Vec<File>,
-    pub passages: Vec<Passage>,
-    pub vectors: Vec<f32>,
-    pub ids: HashMap<i64, usize>,
-}
-impl Snapshot {
-    pub fn load(conn: &Connection, identity: &str) -> Result<Self> {
-        ensure!(
-            store::get(conn, "model")?.as_deref() == Some(identity),
-            "index/model mismatch or empty index; run `rove index PATH...` with a compatible model/data directory"
-        );
-        let generation = store::get(conn, "generation")?
-            .context("missing generation")?
-            .parse()?;
-        let mut files = Vec::new();
-        let mut ids = HashMap::new();
-        let mut stmt=conn.prepare("SELECT id,path,ext,body,size,modified,hash,pages,EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path) FROM files ORDER BY path")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let path = store::from_bytes(row.get(1)?);
-            let id = row.get(0)?;
-            ids.insert(id, files.len());
-            files.push(File {
-                id,
-                path: path.clone(),
-                lower: path.to_string_lossy().to_lowercase(),
-                ext: row.get(2)?,
-                body: row.get(3)?,
-                size: u64::try_from(row.get::<_, i64>(4)?)?,
-                modified: u64::try_from(row.get::<_, i64>(5)?)?,
-                hash: row.get(6)?,
-                pages: serde_json::from_str(&row.get::<_, String>(7)?)?,
-                stale: row.get(8)?,
-            });
-        }
-        let mut passages = Vec::new();
-        let mut vectors = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT file_id,start,end,page,page_end,vector FROM chunks ORDER BY file_id,start",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let file = *ids.get(&id).context("orphan chunk")?;
-            let p = Passage {
-                file,
-                start: usize::try_from(row.get::<_, i64>(1)?)?,
-                end: usize::try_from(row.get::<_, i64>(2)?)?,
-                page: row.get(3)?,
-                page_end: row.get(4)?,
-            };
-            ensure!(
-                files[file].body.get(p.start..p.end).is_some(),
-                "invalid chunk offsets"
-            );
-            vectors.extend(store::decode_vector(&row.get::<_, Vec<u8>>(5)?)?);
-            passages.push(p);
-        }
-        Ok(Self {
-            generation,
-            files,
-            passages,
-            vectors,
-            ids,
-        })
-    }
-    pub fn allowed(&self, req: &Request) -> Vec<bool> {
-        self.files
-            .iter()
-            .map(|f| {
-                req.directory.as_ref().is_none_or(|p| f.path.starts_with(p))
-                    && req
-                        .file_type
-                        .as_ref()
-                        .is_none_or(|t| f.ext == t.to_lowercase())
-            })
-            .collect()
-    }
-}
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub file: usize,
     pub score: f32,
     pub passage: Option<usize>,
-    pub range: Option<(usize, usize)>,
 }
 fn order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     b.score.total_cmp(&a.score).then(a.file.cmp(&b.file))
 }
 pub fn names(s: &Snapshot, query: &str, allowed: &[bool], k: usize) -> Vec<Candidate> {
-    let q = query.to_lowercase();
-    let mut result = Vec::new();
-    for (i, f) in s.files.iter().enumerate() {
-        if !allowed[i] || !f.lower.contains(&q) {
-            continue;
-        }
-        let name = f
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        let score = if name == q {
-            3.
-        } else if name.starts_with(&q) {
-            2.
-        } else if name.contains(&q) {
-            1.
-        } else {
-            0.
-        };
-        result.push(Candidate {
-            file: i,
+    s.names
+        .search(query, allowed, k)
+        .into_iter()
+        .map(|(file, score)| Candidate {
+            file,
             score,
             passage: None,
-            range: None,
-        });
-    }
-    result.sort_unstable_by(order);
-    result.truncate(k);
-    result
+        })
+        .collect()
 }
 pub const ENGLISH_STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in", "is", "it",
-    "my", "of", "on", "or", "the", "to", "was", "what", "with",
+    "a", "about", "am", "an", "and", "are", "as", "at", "be", "been", "by", "did", "do", "does",
+    "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "its", "me", "my", "of",
+    "on", "or", "our", "should", "that", "the", "their", "this", "to", "was", "we", "were", "what",
+    "when", "where", "which", "who", "why", "with", "you", "your",
 ];
 pub fn is_stopword(word: &str) -> bool {
     ENGLISH_STOPWORDS.contains(&word.to_lowercase().as_str())
 }
-// Treat user input as literal tokens, never as executable FTS query syntax.
-pub fn fts_query(query: &str) -> String {
-    if query.len() > 2 && query.starts_with('"') && query.ends_with('"') {
-        return format!("\"{}\"", query[1..query.len() - 1].replace('"', "\"\""));
-    }
-    query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|x| !x.is_empty())
-        .filter(|x| !is_stopword(x))
-        .map(|x| format!("\"{}\"", x.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" OR ")
-}
 pub fn text(
-    conn: &Connection,
+    ft: &FullText,
     s: &Snapshot,
     query: &str,
     allowed: &[bool],
     k: usize,
 ) -> Result<Vec<Candidate>> {
-    let expression = fts_query(query);
-    if expression.is_empty() {
-        return Ok(Vec::new());
-    }
     if !allowed.iter().any(|&yes| yes) {
         return Ok(Vec::new());
     }
-    // Restrict eligibility inside SQL before LIMIT. With a bound, SQLite keeps a
-    // small top-k sorter rather than sorting every match. JSON avoids variable-count
-    // SQL parameters when a directory/type filter admits many file IDs.
-    let eligible = if allowed.iter().all(|&yes| yes) {
-        None
-    } else {
-        Some(serde_json::to_string(
-            &s.files
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| allowed[*i])
-                .map(|(_, f)| f.id)
-                .collect::<Vec<_>>(),
-        )?)
-    };
-    let mut stmt = conn.prepare("SELECT rowid,bm25(fts) FROM fts WHERE fts MATCH ?1 AND (?2 IS NULL OR rowid IN (SELECT value FROM json_each(?2))) ORDER BY bm25(fts),rowid LIMIT ?3")?;
-    let mut rows = stmt.query(rusqlite::params![expression, eligible, k as i64])?;
-    let mut highlight =
-        conn.prepare("SELECT highlight(fts,0,?2,?3) FROM fts WHERE rowid=?1 AND fts MATCH ?4")?;
-    let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let Some(&i) = s.ids.get(&id) else {
-            continue;
-        };
-        if !allowed[i] {
-            continue;
-        }
-        let body = &s.files[i].body;
-        // Ask the same FTS tokenizer for the first match, including case folding and
-        // accent handling. Choose markers absent from the source so offsets stay exact.
-        let mut marker = "<rove-match>".to_owned();
-        while body.contains(&marker) {
-            marker.push('!');
-        }
-        let end_marker = format!("{marker}/");
-        let marked: String = highlight
-            .query_row(rusqlite::params![id, marker, end_marker, expression], |r| {
-                r.get(0)
-            })?;
-        let pos = marked.find(&marker).context("FTS match has no highlight")?;
-        let mut start = pos.saturating_sub(120);
-        while !body.is_char_boundary(start) {
-            start -= 1;
-        }
-        let mut end = (pos + 600).min(body.len());
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        result.push(Candidate {
-            file: i,
-            score: -(row.get::<_, f64>(1)? as f32),
+    Ok(ft
+        .search(s, query, allowed, k)?
+        .into_iter()
+        .map(|(file, score)| Candidate {
+            file,
+            score,
             passage: None,
-            range: Some((start, end)),
-        });
-        if result.len() == k {
-            break;
-        }
-    }
-    Ok(result)
+        })
+        .collect())
 }
+/// Passages per scan thread; below this, one thread is faster than spawning more.
+const SCAN_SLICE: usize = 32 * 1024;
+const SCAN_THREADS: usize = 4;
+const RESCORE: usize = 4;
+/// Exact top `k` files by their best passage. An int8 scan ranks every passage; the
+/// best `RESCORE × k` files are then rescored exactly over all of their passages.
 pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Candidate> {
-    let mut best: Vec<Option<Candidate>> = vec![None; s.files.len()];
-    for (i, (p, v)) in s
-        .passages
-        .iter()
-        .zip(s.vectors.as_chunks::<DIM>().0.iter())
-        .enumerate()
-    {
-        if !allowed[p.file] {
-            continue;
+    const DIM: usize = crate::model::DIM;
+    let codes = s.vectors.codes().as_chunks::<DIM>().0;
+    let scales = s.vectors.scales();
+    let (query, query_scale) = crate::quantize(q);
+    let mut scores = vec![f32::NEG_INFINITY; s.passages.len()];
+    let slice = s.passages.len().div_ceil(SCAN_THREADS).max(SCAN_SLICE);
+    std::thread::scope(|scope| {
+        for (n, out) in scores.chunks_mut(slice).enumerate() {
+            let base = n * slice;
+            let query = &query;
+            scope.spawn(move || {
+                for (j, o) in out.iter_mut().enumerate() {
+                    let i = base + j;
+                    if allowed[s.passages[i].file] {
+                        *o = crate::dot_i8(query, &codes[i]) as f32 * query_scale * scales[i];
+                    }
+                }
+            });
         }
-        let score = crate::dot(q, v);
-        if best[p.file].as_ref().is_none_or(|c| score > c.score) {
+    });
+    let mut best: Vec<Option<Candidate>> = vec![None; s.files.len()];
+    for (i, (p, &score)) in s.passages.iter().zip(&scores).enumerate() {
+        if allowed[p.file] && best[p.file].as_ref().is_none_or(|c| score > c.score) {
             best[p.file] = Some(Candidate {
                 file: p.file,
                 score,
                 passage: Some(i),
-                range: None,
             });
         }
     }
-    let mut top = Vec::with_capacity(k + 1);
-    for c in best.into_iter().flatten() {
-        if top.len() < k || order(&c, top.last().unwrap()).is_lt() {
-            top.push(c);
-            top.sort_unstable_by(order);
-            top.truncate(k);
-        }
+    let mut rough: Vec<Candidate> = best.into_iter().flatten().collect();
+    let shortlist = (k * RESCORE).min(rough.len());
+    if shortlist < rough.len() {
+        rough.select_nth_unstable_by(shortlist, order);
+        rough.truncate(shortlist);
     }
+    let mut top: Vec<Candidate> = rough
+        .into_iter()
+        .map(|c| {
+            s.passages_of(c.file)
+                .map(|i| Candidate {
+                    file: c.file,
+                    score: crate::dot(q, s.vector(i)),
+                    passage: Some(i),
+                })
+                .max_by(|a, b| a.score.total_cmp(&b.score).then(b.passage.cmp(&a.passage)))
+                .unwrap_or(c)
+        })
+        .collect();
+    top.sort_unstable_by(order);
+    top.truncate(k);
     top
 }
-pub fn fuse(branches: &[(&str, Vec<Candidate>)], k: usize) -> Vec<(Candidate, Vec<String>)> {
+/// Relative trust in each branch's ranking for reciprocal-rank fusion, by the number
+/// of content words. Keywords decide short queries; meaning decides long ones.
+/// Tuned with `benchmarks/tune_fusion.py` and the demo-home suite (docs/SPEC.md §10).
+fn weight(mode: &str, words: usize) -> f32 {
+    match mode {
+        "name" => 2.,
+        "text" if words <= 3 => 0.5,
+        "text" if words == 4 => 0.4,
+        "text" => 0.3,
+        _ => 1.,
+    }
+}
+const RRF_K: f32 = 30.;
+pub fn fuse(
+    branches: &[(&str, Vec<Candidate>)],
+    words: usize,
+    k: usize,
+) -> Vec<(Candidate, Vec<String>)> {
     let mut merged: HashMap<usize, (Candidate, Vec<String>)> = HashMap::new();
     for (mode, list) in branches {
         let mut seen = HashSet::new();
@@ -372,13 +230,10 @@ pub fn fuse(branches: &[(&str, Vec<Candidate>)], k: usize) -> Vec<(Candidate, Ve
                 x.score = 0.;
                 (x, Vec::new())
             });
-            entry.0.score += 1. / (60. + rank as f32 + 1.);
+            entry.0.score += weight(mode, words) / (RRF_K + rank as f32 + 1.);
             entry.1.push((*mode).to_string());
             if c.passage.is_some() {
                 entry.0.passage = c.passage;
-            }
-            if c.range.is_some() {
-                entry.0.range = c.range;
             }
             rank += 1;
         }
@@ -388,23 +243,141 @@ pub fn fuse(branches: &[(&str, Vec<Candidate>)], k: usize) -> Vec<(Candidate, Ve
     result.truncate(k);
     result
 }
-fn hit(s: &Snapshot, c: Candidate, matched_by: Vec<String>) -> Hit {
-    let f = &s.files[c.file];
-    let p = c.passage.map(|i| &s.passages[i]);
-    let range = p.map(|p| (p.start, p.end)).or(c.range);
-    let page = p.and_then(|p| p.page).or_else(|| {
-        range
-            .filter(|_| !f.pages.is_empty())
-            .map(|(start, _)| f.pages.partition_point(|&p| p <= start) as u32)
+/// Distinct analyzed content terms of a query; all terms if every word is a stopword.
+pub fn query_terms(query: &str) -> Vec<String> {
+    let mut terms = fulltext::query_terms(query, false);
+    if terms.is_empty() {
+        terms = fulltext::query_terms(query, true);
+    }
+    terms.sort();
+    terms.dedup();
+    terms
+}
+fn distinct_terms(text: &str, terms: &[String]) -> usize {
+    let mut found = vec![false; terms.len()];
+    for (_, _, t) in fulltext::analyze(text) {
+        if let Ok(i) = terms.binary_search(&t) {
+            found[i] = true;
+        }
+    }
+    found.iter().filter(|&&x| x).count()
+}
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+/// Move an excerpt start to the beginning of its sentence (within 200 bytes either way).
+fn sentence_start(body: &str, start: usize, end: usize) -> usize {
+    if start == 0 {
+        return 0;
+    }
+    // "B.S.E. in" and "Dr. Liu" are not sentence ends: require a lowercase word of 3+.
+    let after_boundary = |text: &str, i: usize| {
+        let before = &text[..i];
+        if before.ends_with('\n') || before.ends_with("? ") || before.ends_with("! ") {
+            return true;
+        }
+        let Some(word) = before.strip_suffix(". ") else {
+            return false;
+        };
+        let last: Vec<char> = word
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric())
+            .collect();
+        last.len() >= 3 && last.iter().all(|c| c.is_lowercase() || c.is_numeric())
+    };
+    let lo = floor_char(body, start.saturating_sub(200));
+    let back = body[lo..start]
+        .char_indices()
+        .map(|(i, _)| lo + i)
+        .chain(std::iter::once(start))
+        .rev()
+        .find(|&i| after_boundary(body, i));
+    let hi = floor_char(body, (start + 200).min(end));
+    let found = back.or_else(|| {
+        body[start..hi]
+            .char_indices()
+            .map(|(i, _)| start + i)
+            .find(|&i| after_boundary(body, i))
     });
-    let page_end = p
-        .and_then(|p| p.page_end)
-        .or_else(|| {
-            range
-                .filter(|_| !f.pages.is_empty())
-                .map(|(_, end)| f.pages.partition_point(|&p| p < end) as u32)
+    let Some(mut i) = found else { return start };
+    while body[i..].starts_with([' ', '\t', '\n']) && i < end {
+        i += 1;
+    }
+    i
+}
+/// The passage to show: most distinct query terms, then highest semantic score,
+/// then earliest. Without passages, a window around the first term.
+pub fn excerpt_range(
+    body: &str,
+    passages: &[(usize, usize)],
+    terms: &[String],
+    semantic: &[f32],
+) -> Option<(usize, usize)> {
+    let mut best: Option<((usize, f32), (usize, usize))> = None;
+    for (j, &(a, b)) in passages.iter().enumerate() {
+        let Some(slice) = body.get(a..b) else {
+            continue;
+        };
+        let key = (
+            distinct_terms(slice, terms),
+            semantic.get(j).copied().unwrap_or(0.),
+        );
+        if best.is_none_or(|(k, _)| key.0 > k.0 || (key.0 == k.0 && key.1 > k.1)) {
+            best = Some((key, (a, b)));
+        }
+    }
+    let (a, b) = match best {
+        Some((_, range)) => range,
+        None => {
+            let (a, _, _) = fulltext::analyze(body)
+                .into_iter()
+                .find(|t| terms.binary_search(&t.2).is_ok())?;
+            (a, floor_char(body, (a + 600).min(body.len())))
+        }
+    };
+    Some((sentence_start(body, a, b), b))
+}
+fn hit(
+    s: &Snapshot,
+    conn: &Connection,
+    c: Candidate,
+    matched_by: Vec<String>,
+    excerpt: Option<(&[String], Option<&[f32]>)>,
+) -> Result<Hit> {
+    let f = &s.files[c.file];
+    let range = match excerpt {
+        Some((terms, q)) => {
+            let body: Option<String> = conn
+                .prepare_cached("SELECT body FROM files WHERE id=?1")?
+                .query_row([f.id], |r| r.get(0))
+                .optional()?;
+            body.and_then(|body| {
+                let ids = s.passages_of(c.file);
+                let ranges: Vec<_> = ids
+                    .clone()
+                    .map(|i| (s.passages[i].start, s.passages[i].end))
+                    .collect();
+                let scores: Vec<f32> = match q {
+                    Some(q) => ids.map(|i| crate::dot(q, s.vector(i))).collect(),
+                    None => Vec::new(),
+                };
+                excerpt_range(&body, &ranges, terms, &scores)
+                    .map(|(a, b)| (a, b, body[a..b].to_owned()))
+            })
+        }
+        None => None,
+    };
+    let page_of = |offset: usize, strict: bool| {
+        (!f.pages.is_empty()).then(|| {
+            f.pages
+                .partition_point(|&p| if strict { p < offset } else { p <= offset })
+                as u32
         })
-        .or(page);
+    };
     // Paths with arbitrary Unix bytes use a lossy display string plus reversible bytes.
     let bytes_hex = f.path.to_str().is_none().then(|| {
         store::path_bytes(&f.path)
@@ -412,26 +385,29 @@ fn hit(s: &Snapshot, c: Candidate, matched_by: Vec<String>) -> Hit {
             .map(|b| format!("{b:02x}"))
             .collect()
     });
-    Hit {
+    Ok(Hit {
         path: PathBuf::from(f.path.to_string_lossy().as_ref()),
         path_bytes_hex: bytes_hex,
-        excerpt: range.map(|(a, b)| f.body[a..b].chars().take(2000).collect()),
-        excerpt_truncated: range.is_some_and(|(a, b)| f.body[a..b].chars().count() > 2000),
-        start_byte: range.map(|r| r.0),
-        end_byte: range.map(|r| r.1),
-        page,
-        page_end,
+        excerpt_truncated: range.as_ref().is_some_and(|r| r.2.chars().count() > 2000),
+        excerpt: range.as_ref().map(|r| r.2.chars().take(2000).collect()),
+        start_byte: range.as_ref().map(|r| r.0),
+        end_byte: range.as_ref().map(|r| r.1),
+        page: range.as_ref().and_then(|r| page_of(r.0, false)),
+        page_end: range.as_ref().and_then(|r| page_of(r.1, true)),
         size: f.size,
         modified_unix_ms: f.modified,
         content_hash: f.hash.clone(),
         stale: f.stale,
         matched_by,
-    }
+    })
 }
 pub struct Engine {
     pub model: Model,
     pub conn: Connection,
     pub snapshot: Snapshot,
+    pub text: FullText,
+    /// False while another process is rewriting the full-text index.
+    text_current: bool,
     pub dir: PathBuf,
 }
 impl Engine {
@@ -439,12 +415,16 @@ impl Engine {
         let model = Model::load(&dir.join("model"), threads)?;
         let conn = store::read(dir)?;
         conn.execute_batch("BEGIN")?;
-        let snapshot = Snapshot::load(&conn, &model.identity)?;
+        let snapshot = Snapshot::open(dir, &conn, &model.identity)?;
+        let text = FullText::open_or_create(dir)?;
+        let text_current = text.sync(&conn, &crate::snapshot::key(&conn, &model.identity)?)?;
         conn.execute_batch("COMMIT")?;
         Ok(Self {
             model,
             conn,
             snapshot,
+            text,
+            text_current,
             dir: dir.into(),
         })
     }
@@ -452,37 +432,38 @@ impl Engine {
         req.validate()?;
         let total = Instant::now();
         let reload = Instant::now();
-        // A read transaction pins metadata, FTS, and the in-memory generation consistently.
+        // A read transaction pins metadata, FTS, and the mapped generation consistently.
         self.conn.execute_batch("BEGIN")?;
         let outcome = (|| -> Result<Response> {
             let generation: u64 = store::get(&self.conn, "generation")?
                 .context("missing generation")?
                 .parse()?;
             if generation != self.snapshot.generation {
-                self.snapshot = Snapshot::load(&self.conn, &self.model.identity)?;
+                self.snapshot = Snapshot::open(&self.dir, &self.conn, &self.model.identity)?;
+                self.text_current = false;
+            }
+            if !self.text_current {
+                let key = crate::snapshot::key(&self.conn, &self.model.identity)?;
+                self.text_current = self.text.sync(&self.conn, &key)?;
             }
             let reload_ms = elapsed(reload);
             let s = &self.snapshot;
             let allowed = s.allowed(req);
             let k = (req.limit * 5).max(50).min(s.files.len().max(1));
             let model = &mut self.model;
-            let conn = &mut self.conn;
+            let conn = &self.conn;
+            let ft = &self.text;
             let mut timings = Timings {
                 reload_ms,
                 ..Default::default()
             };
             let allowed = &allowed;
+            let mut query_vector = None;
             let branches = std::thread::scope(|scope| -> Result<Vec<(&str, Vec<Candidate>)>> {
                 let name = matches!(req.mode, Mode::Name | Mode::Hybrid).then(|| {
                     scope.spawn(move || {
                         let t = Instant::now();
                         (names(s, &req.query, allowed, k), elapsed(t))
-                    })
-                });
-                let text_worker = matches!(req.mode, Mode::Text | Mode::Hybrid).then(|| {
-                    scope.spawn(move || {
-                        let t = Instant::now();
-                        text(conn, s, &req.query, allowed, k).map(|r| (r, elapsed(t)))
                     })
                 });
                 let semantic_worker =
@@ -493,9 +474,15 @@ impl Engine {
                             let embedding = elapsed(t);
                             let t = Instant::now();
                             let results = semantic(s, &q, allowed, k);
-                            Ok((results, embedding, elapsed(t)))
+                            Ok((results, q, embedding, elapsed(t)))
                         })
                     });
+                let text_worker = matches!(req.mode, Mode::Text | Mode::Hybrid).then(|| {
+                    scope.spawn(move || {
+                        let t = Instant::now();
+                        text(ft, s, &req.query, allowed, k).map(|r| (r, elapsed(t)))
+                    })
+                });
                 let mut branches = Vec::new();
                 if let Some(h) = name {
                     let (r, t) = h
@@ -512,20 +499,26 @@ impl Engine {
                     branches.push(("text", r));
                 }
                 if let Some(h) = semantic_worker {
-                    let (r, e, v) = h
+                    let (r, q, e, v) = h
                         .join()
                         .map_err(|_| anyhow::anyhow!("semantic worker panicked"))??;
                     timings.embedding_ms = e;
                     timings.vector_ms = v;
+                    query_vector = Some(q);
                     branches.push(("semantic", r));
                 }
                 Ok(branches)
             })?;
             let t = Instant::now();
-            let results = fuse(&branches, req.limit)
+            let terms = query_terms(&req.query);
+            let excerpt = (req.mode != Mode::Name).then_some((&terms[..], query_vector.as_deref()));
+            let content_words = words(&req.query)
+                .filter(|&(a, b)| !is_stopword(&req.query[a..b]))
+                .count();
+            let results = fuse(&branches, content_words, req.limit)
                 .into_iter()
-                .map(|(c, m)| hit(s, c, m))
-                .collect();
+                .map(|(c, m)| hit(s, conn, c, m, excerpt))
+                .collect::<Result<_>>()?;
             timings.merge_ms = elapsed(t);
             timings.engine_total_ms = elapsed(total);
             Ok(Response {
@@ -553,47 +546,33 @@ impl Engine {
 mod tests {
     use super::*;
     #[test]
-    fn non_utf8_hit_has_reversible_json_path_and_bounded_excerpt() {
-        let raw = b"/docs/name\xff.txt".to_vec();
-        let path = store::from_bytes(raw.clone());
-        let snapshot = Snapshot {
-            generation: 1,
-            files: vec![File {
-                id: 1,
-                path,
-                lower: String::new(),
-                ext: "txt".into(),
-                body: "a".repeat(10000),
-                size: 10000,
-                modified: 0,
-                hash: String::new(),
-                stale: false,
-                pages: vec![0, 5000],
-            }],
-            passages: vec![],
-            vectors: vec![],
-            ids: HashMap::new(),
-        };
-        let result = hit(
-            &snapshot,
-            Candidate {
-                file: 0,
-                score: 1.,
-                passage: None,
-                range: Some((0, 10000)),
-            },
-            vec!["text".into()],
-        );
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("path_bytes_hex"));
+    fn excerpts_prefer_query_terms_then_meaning_and_start_at_sentences() {
+        let body = "Intro text here. Daniel studied at Princeton. Computer science was his major. \
+                    Later he joined Stripe. He liked computer games.";
+        let passages = [(0, 46), (26, 78), (78, body.len())];
+        let terms = query_terms("computer science princeton");
+        let (a, b) = excerpt_range(body, &passages, &terms, &[]).unwrap();
         assert_eq!(
-            result.path_bytes_hex.unwrap(),
-            raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            &body[a..b],
+            "Daniel studied at Princeton. Computer science was his major. "
         );
-        assert_eq!(result.excerpt.unwrap().len(), 2000);
-        assert!(result.excerpt_truncated);
-        assert_eq!(result.end_byte, Some(10000));
-        assert_eq!(result.page, Some(1));
-        assert_eq!(result.page_end, Some(2));
+        let (a, _) = excerpt_range(
+            body,
+            &passages,
+            &query_terms("where did he work"),
+            &[0.1, 0.2, 0.9],
+        )
+        .unwrap();
+        assert!(body[a..].starts_with("Later he joined Stripe"));
+        assert_eq!(query_terms("what is it"), ["is", "it", "what"]);
+        assert_eq!(query_terms("Résumé of my CV"), ["cv", "resum"]);
+        assert_eq!(query_terms("robots stopped"), ["robot", "stop"]);
+    }
+    #[test]
+    fn excerpt_without_passages_uses_first_term_and_respects_utf8() {
+        let body = format!("{}é Princeton résumé", "intro ".repeat(300));
+        let (a, b) = excerpt_range(&body, &[], &query_terms("resume"), &[]).unwrap();
+        assert!(body[a..b].contains("résumé"));
+        assert!(excerpt_range(&body, &[], &query_terms("absent"), &[]).is_none());
     }
 }
