@@ -49,8 +49,11 @@ enum Cmd {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// Run the search daemon in the foreground (normally started automatically)
     Daemon,
-    /// Interactive search with live results and a preview pane
+    /// Stop the background daemon
+    Stop,
+    /// Interactive search with live results and a preview pane (same as bare `rove`)
     Tui,
     Status,
     Bench {
@@ -112,6 +115,13 @@ fn run() -> Result<()> {
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
+            for path in &paths {
+                ensure!(path.is_dir(), "cannot access root {}", path.display());
+            }
+            if !dir.join("model/manifest.json").exists() {
+                eprintln!("First run: downloading the embedding model (~130 MB)…");
+                model::fetch(&dir.join("model"))?;
+            }
             let mut model = model::Model::load(&dir.join("model"), threads)?;
             let report = ingest::index(&dir, &paths, &mut model)?;
             eprintln!("{}", serde_json::to_string_pretty(&report)?);
@@ -122,7 +132,17 @@ fn run() -> Result<()> {
             );
         }
         Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
-        Some(Cmd::Tui) => rove::tui::run(&dir, cli.limit.into())?,
+        Some(Cmd::Stop) => {
+            if daemon::stop(&dir)? {
+                eprintln!("Rove daemon stopped.");
+            } else {
+                eprintln!("Rove daemon was not running.");
+            }
+        }
+        Some(Cmd::Tui) => {
+            daemon::ensure_running(&dir, threads)?;
+            rove::tui::run(&dir, cli.limit.into())?;
+        }
         Some(Cmd::Status) => {
             let conn = store::read(&dir)?;
             let files: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
@@ -139,7 +159,7 @@ fn run() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &serde_json::json!({"version":1,"generation":store::get(&conn,"generation")?,"model":store::get(&conn,"model")?,"files":files,"chunks":chunks,"failures":failures,"roots":roots,"freshness":"Explicit indexing only; rerun rove index to detect changes."})
+                    &serde_json::json!({"version":1,"daemon_running":daemon::running(&dir),"generation":store::get(&conn,"generation")?,"model":store::get(&conn,"model")?,"files":files,"chunks":chunks,"failures":failures,"roots":roots,"freshness":"Explicit indexing only; rerun rove index to detect changes."})
                 )?
             );
         }
@@ -170,9 +190,11 @@ fn run() -> Result<()> {
         }
         Some(Cmd::Extract { .. }) => unreachable!(),
         None => {
-            let query = cli
-                .query
-                .context("provide a query or subcommand; see rove --help")?;
+            store::private_dir(&dir)?;
+            daemon::ensure_running(&dir, threads)?;
+            let Some(query) = cli.query else {
+                return rove::tui::run(&dir, cli.limit.into());
+            };
             let request = Request {
                 version: 1,
                 query,

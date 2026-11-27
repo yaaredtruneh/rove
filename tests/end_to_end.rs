@@ -95,17 +95,24 @@ fn model_files(dir: &Path) {
     }
 }
 #[test]
-fn output_flags_and_missing_service_fail_clearly() {
+fn output_flags_and_missing_index_fail_clearly() {
     let dir = tempfile::tempdir().unwrap();
     let out = command(dir.path(), &["--json", "--print0", "hello"]);
     assert!(!out.status.success());
     let out = command(dir.path(), &["hello"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("daemon unavailable"));
-    assert!(!dir.path().join("model").exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing indexed yet"));
+    let out = command(dir.path(), &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing indexed yet"));
+    // A bad root is rejected before the first-run model download.
     let out = command(dir.path(), &["index", "/missing-root"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("model unavailable"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot access root"));
+    assert!(!dir.path().join("model").exists());
+    let out = command(dir.path(), &["stop"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
 }
 #[test]
 #[ignore = "requires explicitly prepared local model; set ROVE_TEST_MODEL"]

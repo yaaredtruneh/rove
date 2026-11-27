@@ -5,7 +5,7 @@ engine serves a thin CLI over a private Unix socket. No source files are rescann
 on a query, and no network inference or paid service is used.
 
 This is an English-first macOS prototype. It has no GUI, OCR, cloud integration,
-watcher, automatic daemon startup, or installer.
+file watcher, or packaged installer yet.
 
 ## Try it
 
@@ -20,37 +20,38 @@ result feels wrong, add the query and the file you expected to
 
 ## Build and run
 
-Requires Rust 1.92+, Apple command line tools, macOS 14.4+, and `curl` for the explicit
-model download. Cargo downloads open-source dependencies and the static ONNX Runtime
-CPU/CoreML distribution at build time. Inference is explicitly configured for CPU.
+Requires Rust 1.92+, Apple command line tools, macOS 14.4+, and `curl` for the
+first-run model download. Cargo downloads open-source dependencies and the static ONNX
+Runtime CPU/CoreML distribution at build time. Inference is explicitly configured for CPU.
 
 ```sh
-cargo build --release --locked
-export PATH="$PWD/target/release:$PATH"
-./target/release/rove model fetch
-./target/release/rove index ~/Documents/a-selected-folder
-./target/release/rove daemon
+cargo install --path . --locked     # installs `rove` into ~/.cargo/bin
+rove index ~/Documents              # first run also downloads the model (~130 MB)
+rove                                # interactive search
 ```
 
-In another terminal:
+One-shot searches print paths, so they compose with other tools:
 
 ```sh
-./target/release/rove "cv"
-./target/release/rove "meta"
-./target/release/rove "princeton"
-./target/release/rove "essay about world war ii"
-./target/release/rove "tax documents" --in ~/Documents --type pdf
-./target/release/rove "princeton" --json
-./target/release/rove "princeton" --print0
-./target/release/rove "Princeton" --mode text
-./target/release/rove status
+rove "essay about world war ii"
+rove "tax documents" --in ~/Documents --type pdf
+rove "princeton" --json
+rove "princeton" --print0 | xargs -0 open
+rove "Princeton" --mode text
+rove status
+rove stop
 ```
+
+`rove` and `rove QUERY` start a background daemon when none is running and leave it
+running, so later searches are instant. A daemon from a different build of `rove`
+(after a rebuild or reinstall) is replaced automatically. `rove stop` stops it;
+`rove daemon` runs it in the foreground for debugging. Its log is `daemon.log` in the
+data directory. Searches never download or index. Rerun `rove index` to pick up file
+changes; a running daemon serves the new index on the next query.
 
 `--data-dir DIR` selects an isolated model/index/socket identity. Use the same directory
 for every command. The default is `~/Library/Application Support/Rove`, with private
-permissions. Ordinary searches never download, index, or start the daemon. `model fetch`
-is the only runtime network operation. The daemon stays in the foreground; stop it
-with Ctrl-C. A stale socket after abrupt termination is replaced on the next start.
+permissions. A stale socket after abrupt termination is replaced on the next start.
 
 The supplied local demo, when prepared, uses `--data-dir .rove`; it indexes only the
 public test fixtures. To select your own files, run `index` explicitly.

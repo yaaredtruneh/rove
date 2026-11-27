@@ -2,7 +2,7 @@ use crate::{
     search::{Engine, Request, Response},
     store,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -10,9 +10,11 @@ use std::{
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    process::{Command, Stdio},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const MAX_REQUEST: u64 = 8192;
@@ -100,6 +102,11 @@ pub fn serve(dir: &Path, threads: usize) -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     let _guard = SocketGuard(socket.clone());
+    let info = DaemonInfo {
+        build: build_identity()?,
+    };
+    fs::write(dir.join("daemon.json"), serde_json::to_vec(&info)?)?;
+    let _info_guard = SocketGuard(dir.join("daemon.json"));
     eprintln!(
         "Rove ready: {} (generation {}, cold engine load {:.1} ms)",
         socket.display(),
@@ -146,6 +153,114 @@ pub fn serve(dir: &Path, threads: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+#[derive(Serialize, Deserialize)]
+struct DaemonInfo {
+    build: String,
+}
+/// Identifies the running executable so a rebuilt or reinstalled binary replaces
+/// a daemon that is still serving old code.
+fn build_identity() -> Result<String> {
+    let meta = fs::metadata(std::env::current_exe()?)?;
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
+    Ok(format!(
+        "{}:{}:{modified}",
+        env!("CARGO_PKG_VERSION"),
+        meta.len()
+    ))
+}
+fn read_info(dir: &Path) -> Option<DaemonInfo> {
+    serde_json::from_slice(&fs::read(dir.join("daemon.json")).ok()?).ok()
+}
+pub fn running(dir: &Path) -> bool {
+    socket_path(dir).is_ok_and(|s| UnixStream::connect(s).is_ok())
+}
+/// PID of the process serving the socket, from the kernel rather than a file, so
+/// daemons from older builds (or with a stale daemon.json) can still be stopped.
+fn peer_pid(dir: &Path) -> Option<libc::pid_t> {
+    use std::os::fd::AsRawFd;
+    let stream = UnixStream::connect(socket_path(dir).ok()?).ok()?;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && pid > 0).then_some(pid)
+}
+/// Stop the daemon for `dir`. Returns false if none was running.
+pub fn stop(dir: &Path) -> Result<bool> {
+    let Some(pid) = peer_pid(dir) else {
+        return Ok(false);
+    };
+    ensure!(
+        unsafe { libc::kill(pid, libc::SIGTERM) } == 0,
+        "could not signal daemon process {pid}"
+    );
+    let start = Instant::now();
+    while running(dir) {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "daemon did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(dir.join("daemon.json"));
+    Ok(true)
+}
+/// Start a background daemon for `dir` unless a current one is already serving.
+pub fn ensure_running(dir: &Path, threads: usize) -> Result<()> {
+    if running(dir) {
+        if read_info(dir).is_some_and(|i| i.build == build_identity().unwrap_or_default()) {
+            return Ok(());
+        }
+        eprintln!("Rove was rebuilt; restarting the daemon…");
+        stop(dir)?;
+    }
+    ensure!(
+        dir.join("index.sqlite3").exists(),
+        "nothing indexed yet. Index a folder first, e.g.\n  rove index ~/Documents"
+    );
+    let log = dir.join("daemon.log");
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("--threads")
+        .arg(threads.to_string())
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log)?)
+        // Own process group: Ctrl-C in the launching terminal must not stop it.
+        .process_group(0)
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        if running(dir) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            // A concurrently started daemon may have won the lock.
+            if running(dir) {
+                return Ok(());
+            }
+            bail!(
+                "daemon exited ({status}): {}",
+                fs::read_to_string(&log).unwrap_or_default().trim()
+            );
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(60),
+            "daemon did not become ready; see {}",
+            log.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 pub fn query(dir: &Path, request: &Request) -> Result<Response> {
     request.validate()?;

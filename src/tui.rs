@@ -50,15 +50,6 @@ impl App {
 /// Interactive search: results update on every keystroke and the focused result
 /// is previewed with query terms highlighted. Talks to `rove daemon`.
 pub fn run(dir: &Path, limit: usize) -> Result<()> {
-    // Fail before taking over the terminal if the daemon is not running.
-    daemon::socket_path(dir)
-        .and_then(|s| Ok(std::os::unix::net::UnixStream::connect(s)?))
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Rove daemon unavailable; start `rove --data-dir {} daemon` in another terminal",
-                dir.display()
-            )
-        })?;
     let (jobs, job_rx) = mpsc::channel::<(u64, Request)>();
     let (done, results) = mpsc::channel::<(u64, std::result::Result<Response, String>)>();
     let worker_dir = dir.to_owned();
