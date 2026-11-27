@@ -237,6 +237,21 @@ Adding a language means adding data and a registry entry, not changing the engin
 - Retrieval chunks: ~300 tokens, ~40 overlap (current), structure-aware (headings,
   sections, pages, paragraphs), with title/path context prepended for embedding only.
   Size and overlap are tuned on the eval suite; the chunker version is part of the index identity.
+- **Structure first, models where structure is missing.** Most formats already carry
+  structure: DOCX styles (headings, paragraphs, lists, tables), Markdown headings,
+  HTML elements, slide boundaries, spreadsheet sheets and rows. A parser turns each
+  file into blocks (heading, paragraph, list, table, page), and chunks are packed from
+  whole blocks, so a chunk is a semantically complete unit without any model.
+  PDFs lack reliable structure; layout analysis (font sizes, spacing, columns) recovers
+  most of it.
+- **Model-assisted chunking** where it pays: a small local language model can decide
+  section boundaries in messy PDFs and write a one-line context for each chunk
+  ("Lease, termination section") that is prepended before embedding (contextual
+  retrieval). Cost is the constraint: a home folder can hold on the order of 100M
+  tokens, far more than a local model can read quickly on a laptop, so this runs in
+  the background on high-value documents only, and its output is cached by content
+  hash so it is computed once and stays deterministic. Adopted only if the eval shows
+  a gain over structural chunking.
 - Highlights: after retrieval, score the sentences of the best chunk(s) of the focused file
   (keyword overlap + embedding similarity) and return byte ranges for the preview.
   Offsets always refer to the extracted text, with page mapping for PDFs.
