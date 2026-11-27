@@ -23,8 +23,63 @@ const ACCENT: Color = Color::Rgb(122, 162, 247);
 const DIM: Color = Color::Rgb(110, 115, 135);
 const MARK: Color = Color::Rgb(255, 214, 102);
 
+const HISTORY_LIMIT: usize = 500;
+
+/// Past searches, oldest first, persisted one per line in the data directory.
+struct History {
+    entries: Vec<String>,
+    path: Option<PathBuf>,
+}
+impl History {
+    fn load(path: PathBuf) -> Self {
+        let entries = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            entries,
+            path: Some(path),
+        }
+    }
+    /// Remember a search as the most recent entry, without duplicates.
+    fn record(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        self.entries.retain(|e| e != query);
+        self.entries.push(query.to_owned());
+        let excess = self.entries.len().saturating_sub(HISTORY_LIMIT);
+        self.entries.drain(..excess);
+        if let Some(path) = &self.path {
+            let _ = std::fs::write(path, self.entries.join("\n") + "\n");
+        }
+    }
+    fn older(&self, current: Option<usize>) -> Option<usize> {
+        match current {
+            None => self.entries.len().checked_sub(1),
+            Some(i) => Some(i.saturating_sub(1)),
+        }
+    }
+    /// The next newer entry, or None when stepping past the newest.
+    fn newer(&self, current: usize) -> Option<usize> {
+        (current + 1 < self.entries.len()).then_some(current + 1)
+    }
+}
+
+fn next_mode(mode: Mode, forward: bool) -> Mode {
+    const ORDER: [Mode; 4] = [Mode::Hybrid, Mode::Name, Mode::Text, Mode::Semantic];
+    let i = ORDER.iter().position(|m| *m == mode).unwrap_or(0);
+    ORDER[if forward { (i + 1) % 4 } else { (i + 3) % 4 }]
+}
+
 struct App {
     query: String,
+    history: History,
+    /// Index into history while walking it with the arrow keys.
+    browsing: Option<usize>,
     mode: Mode,
     seq: u64,
     shown_seq: u64,
@@ -68,6 +123,8 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
 
     let mut app = App {
         query: String::new(),
+        history: History::load(dir.join("history")),
+        browsing: None,
         mode: Mode::Hybrid,
         seq: 0,
         shown_seq: 0,
@@ -78,6 +135,12 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
         error: None,
     };
     let mut terminal = ratatui::init();
+    // Dictation tools and the clipboard paste whole phrases; take them as one edit
+    // so an embedded newline is never read as Enter.
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::EnableBracketedPaste
+    );
     let outcome = (|| -> Result<()> {
         loop {
             while let Ok((seq, outcome)) = results.try_recv() {
@@ -99,57 +162,87 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
             if !event::poll(Duration::from_millis(16))? {
                 continue;
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             let mut changed = false;
-            match key.code {
-                KeyCode::Char('c') if ctrl => break,
-                KeyCode::Esc if app.query.is_empty() => break,
-                KeyCode::Esc => {
-                    app.query.clear();
+            let key = match event::read()? {
+                Event::Paste(text) => {
+                    let text: String = text
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
+                    app.query.push_str(&text);
+                    app.browsing = None;
                     changed = true;
+                    None
                 }
-                KeyCode::Char('u') if ctrl => {
-                    app.query.clear();
-                    changed = true;
+                Event::Key(key) if key.kind == KeyEventKind::Press => Some(key),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let editing = matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc
+                ) && !(ctrl && key.code == KeyCode::Char('c'));
+                if editing {
+                    app.browsing = None;
                 }
-                KeyCode::Char('w') if ctrl => {
-                    let trimmed = app.query.trim_end().len();
-                    let cut = app.query[..trimmed].rfind(' ').map_or(0, |i| i + 1);
-                    app.query.truncate(cut);
-                    changed = true;
+                match key.code {
+                    KeyCode::Char('c') if ctrl => {
+                        app.history.record(&app.query);
+                        break;
+                    }
+                    KeyCode::Esc if app.query.is_empty() => break,
+                    KeyCode::Esc => {
+                        remember_if_useful(&mut app);
+                        app.query.clear();
+                        changed = true;
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        remember_if_useful(&mut app);
+                        app.query.clear();
+                        changed = true;
+                    }
+                    KeyCode::Char('w') if ctrl => {
+                        let trimmed = app.query.trim_end().len();
+                        let cut = app.query[..trimmed].rfind(' ').map_or(0, |i| i + 1);
+                        app.query.truncate(cut);
+                        changed = true;
+                    }
+                    KeyCode::Up if app.query.is_empty() || app.browsing.is_some() => {
+                        if let Some(i) = app.history.older(app.browsing) {
+                            app.browsing = Some(i);
+                            app.query = app.history.entries[i].clone();
+                            changed = true;
+                        }
+                    }
+                    KeyCode::Down if app.browsing.is_some() => {
+                        app.browsing = app.browsing.and_then(|i| app.history.newer(i));
+                        app.query = app
+                            .browsing
+                            .map_or_else(String::new, |i| app.history.entries[i].clone());
+                        changed = true;
+                    }
+                    KeyCode::Right if app.browsing.is_some() => app.browsing = None,
+                    KeyCode::Up => app.list.select_previous(),
+                    KeyCode::Char('p') if ctrl => app.list.select_previous(),
+                    KeyCode::Down => app.list.select_next(),
+                    KeyCode::Char('n') if ctrl => app.list.select_next(),
+                    KeyCode::Char('o') if ctrl => reveal(&mut app),
+                    KeyCode::Enter => open(&mut app),
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        app.mode = next_mode(app.mode, key.code == KeyCode::Tab);
+                        changed = true;
+                    }
+                    KeyCode::Backspace => {
+                        app.query.pop();
+                        changed = true;
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        app.query.push(c);
+                        changed = true;
+                    }
+                    _ => {}
                 }
-                KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
-                    app.list.select_previous()
-                }
-                KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl => {
-                    app.list.select_next()
-                }
-                KeyCode::Char('o') if ctrl => reveal(&mut app),
-                KeyCode::Enter => open(&mut app),
-                KeyCode::Tab => {
-                    app.mode = match app.mode {
-                        Mode::Hybrid => Mode::Name,
-                        Mode::Name => Mode::Text,
-                        Mode::Text => Mode::Semantic,
-                        Mode::Semantic => Mode::Hybrid,
-                    };
-                    changed = true;
-                }
-                KeyCode::Backspace => {
-                    app.query.pop();
-                    changed = true;
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    app.query.push(c);
-                    changed = true;
-                }
-                _ => {}
             }
             if changed {
                 app.seq += 1;
@@ -176,11 +269,22 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
         }
         Ok(())
     })();
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::DisableBracketedPaste
+    );
     ratatui::restore();
     outcome
 }
 
+/// Keep a search that was abandoned only if it actually found something.
+fn remember_if_useful(app: &mut App) {
+    if !app.results.is_empty() {
+        app.history.record(&app.query);
+    }
+}
 fn open(app: &mut App) {
+    app.history.record(&app.query);
     if let Some(hit) = app.selected() {
         let path = hit.path.clone();
         app.status = Some(match Command::new("open").arg(&path).status() {
@@ -190,6 +294,7 @@ fn open(app: &mut App) {
     }
 }
 fn reveal(app: &mut App) {
+    app.history.record(&app.query);
     if let Some(hit) = app.selected() {
         let path = hit.path.clone();
         let _ = Command::new("open").arg("-R").arg(&path).status();
@@ -209,8 +314,16 @@ fn draw(f: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(body);
     draw_results(f, app, left);
     draw_preview(f, app, right);
-    let hint = app.status.clone().unwrap_or_else(|| {
-        "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥ mode   ^U clear   esc quit".into()
+    let hint = app.status.clone().unwrap_or_else(|| match app.browsing {
+        Some(i) => format!(
+            "history {}/{}   ↑ older   ↓ newer   → keep   ⏎ open top result",
+            app.history.entries.len() - i,
+            app.history.entries.len()
+        ),
+        None if app.query.is_empty() && !app.history.entries.is_empty() => {
+            "↑ history   ⇥/⇧⇥ mode   esc quit".into()
+        }
+        None => "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥/⇧⇥ mode   ^U clear   esc quit".into(),
     });
     f.render_widget(Paragraph::new(hint).fg(DIM), footer);
 }
@@ -479,6 +592,37 @@ fn type_tag(path: &Path) -> (&'static str, Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_dedupes_caps_and_walks() {
+        let mut h = History {
+            entries: Vec::new(),
+            path: None,
+        };
+        for q in ["lease", "  ", "cv", "lease"] {
+            h.record(q);
+        }
+        assert_eq!(h.entries, ["cv", "lease"]);
+        assert_eq!(h.older(None), Some(1));
+        assert_eq!(h.older(Some(1)), Some(0));
+        assert_eq!(h.older(Some(0)), Some(0));
+        assert_eq!(h.newer(0), Some(1));
+        assert_eq!(h.newer(1), None);
+        for i in 0..HISTORY_LIMIT + 10 {
+            h.record(&i.to_string());
+        }
+        assert_eq!(h.entries.len(), HISTORY_LIMIT);
+        assert_eq!(h.entries.last().unwrap(), &(HISTORY_LIMIT + 9).to_string());
+    }
+    #[test]
+    fn mode_cycles_both_ways() {
+        let mut m = Mode::Hybrid;
+        for _ in 0..4 {
+            m = next_mode(m, true);
+        }
+        assert_eq!(m, Mode::Hybrid);
+        assert_eq!(next_mode(Mode::Hybrid, false), Mode::Semantic);
+        assert_eq!(next_mode(next_mode(Mode::Text, true), false), Mode::Text);
+    }
     #[test]
     fn civil_dates() {
         assert_eq!(date(0), "1970-01-01");

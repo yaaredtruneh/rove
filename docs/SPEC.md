@@ -150,12 +150,31 @@ Adding a language means adding data and a registry entry, not changing the engin
   (keyword overlap + embedding similarity) and return byte ranges for the preview.
   Offsets always refer to the extracted text, with page mapping for PDFs.
 
-## 9. Formats
+## 9. Formats, apps, and images
 
-Now: txt, md, source text, PDF (text layer), DOCX. Next: pptx, xlsx, rtf, html, eml, Pages,
-Keynote, Numbers. Later: OCR via Apple Vision for scans and images. Every extractor is
-versioned, fuzzed, and bounded (size, pages, time) and runs out of process when it parses
-untrusted binary formats.
+Content is extracted today from txt, md/markdown, rst, py, c, h, PDF (text layer), and
+DOCX. Every other file is searchable by name only. Next: all common source and config
+text (rs, js, ts, go, java, swift, json, yaml, toml, html, csv), then pptx, xlsx, rtf, eml,
+Pages, Keynote, Numbers. Every extractor is versioned, fuzzed, and bounded (size, pages,
+time) and runs out of process when it parses untrusted binary formats.
+
+- **Apps**: `.app` bundles are single results, never descended into. `/Applications`,
+  `/System/Applications`, and `~/Applications` are indexed by default. Names come from
+  `CFBundleDisplayName`/`CFBundleName`, with aliases (`1Password` ↔ "onepassword",
+  `Visual Studio Code` ↔ "vs code", initials). Enter launches the app. Apps rank first
+  for short queries, boosted by how often they are launched.
+- **Type words**: the query parser maps type words to filters (`pdf`, `docx`, `app`,
+  `image`, `python`/`py`, `type:c`). Bare ambiguous words like "c" only filter when
+  written as `type:c`.
+- **Images** (target: first public release):
+  - *Preview*: thumbnails in the TUI via terminal image protocols (iTerm2, Kitty,
+    WezTerm, Ghostty; `ratatui-image`), Quick Look in the Mac app.
+  - *Text in images*: OCR with Apple Vision for screenshots, photographed receipts, and
+    scanned PDFs. The text joins the normal BM25 and semantic indexes.
+  - *Visual search*: an image–text embedding model (e.g. MobileCLIP or SigLIP) embeds
+    images and queries into one space, so "a picture of a table" finds photos of tables.
+    Separate vector space from the text model; evaluated with its own labeled set of
+    real photos (the demo home's images are placeholders today).
 
 ## 10. Testing and benchmarks
 
@@ -171,22 +190,98 @@ untrusted binary formats.
     `testdata/demo-home.queries.json` maps each query to its expected file(s) and,
     where relevant, the passage that should be highlighted. It covers name, content,
     paraphrase, filter (`pdf ...`), typo, and partial-as-you-type queries.
-    `rove evaluate --suite demo` runs it in seconds on every PR. The same folder is
+    `rove evaluate --queries testdata/demo-home.queries.json` (or `scripts/demo.sh eval`) runs it in seconds on every PR. The same folder is
     what we use for hands-on testing in `rove tui`; every bad result found by hand
     becomes a new labeled query.
   - *BEIR* (SciFact, FiQA, TREC-COVID) and Tantivy BM25 baseline: nightly.
+  - *Embedding model comparison*: behind the `Embedder` trait, each candidate model
+    indexes the same corpora into its own data directory; a report compares quality
+    (demo home + BEIR), query latency, indexing throughput, RAM, and disk. Candidates:
+    bge-small-en-v1.5 (current), bge-base, gte-small, snowflake-arctic-embed-s,
+    nomic-embed-text-v1.5, multilingual-e5-small, and a static Model2Vec model. The demo
+    suite must grow to a few hundred queries to separate good models reliably.
   - Gate: no metric regression beyond a set tolerance; hybrid ≥ best single branch.
 - **Latency**: microbenchmarks (criterion/divan; CodSpeed-style regression tracking) and
   the end-to-end socket/CLI harness at 10k/100k/1M chunks, p50/p95/p99, reported with hardware.
 - **Scale**: synthetic 1M-file trees for crawl, watcher catch-up, and memory.
 
-## 11. Roadmap
+## 11. Terminal interface
+
+`rove` with no arguments opens the TUI; `rove QUERY` prints paths for scripts. Both start
+the daemon if needed (replacing one from a different build); `rove stop` stops it.
+
+| Key | Action |
+|---|---|
+| typing / paste | Search as you type; pasted text is one edit, newlines become spaces |
+| ↑ on an empty box | Walk back through search history (↑ older, ↓ newer, → keep) |
+| ↑ ↓, ^P ^N | Move through results |
+| ⏎ / ^O | Open / reveal in Finder |
+| ⇥ / ⇧⇥ | Next / previous mode: hybrid, name, text, semantic |
+| esc, ^U, ^W | Clear (esc again quits), clear, delete word |
+
+History stores searches that led somewhere (opened, revealed, cleared with results, or
+active at quit), newest last, deduplicated, at most 500, in the private data directory.
+Later it doubles as local ranking feedback: which query led to which opened file.
+
+## 12. Voice input
+
+People will dictate queries with tools like Wispr Flow, which insert whole phrases at
+once. That changes the queries more than the interface:
+
+- **Longer, conversational queries with filler**: "um, find that PDF Sam sent me about
+  the lease". The parser drops fillers and politeness, and long queries lean towards
+  semantic search.
+- **People, time, and provenance**: "from Sam", "last week", "that I downloaded
+  yesterday". Needs sender/author metadata, download source (`kMDItemWhereFroms`), and
+  date parsing, which help typed queries too.
+- **Questions, not keywords**: "when does my lease end?" The preview should lead with
+  the answering sentence (§8 highlighting), and later can show the extracted answer
+  itself above the results.
+- **Verbs**: "open my CV", "show the Japan itinerary in Finder", "email the W-2 to
+  Sam". Leading verbs map to actions on the top result.
+- **Reliability**: dictated text arrives in bursts; queries coalesce to the latest, and
+  pasted newlines never trigger Enter.
+
+## 13. Agents
+
+Agents are a second kind of user: they search far more often than people, never get
+tired of reading results, and need structured, passage-level answers. "The fastest way
+for an agent to find anything on your Mac" is a story in its own right.
+
+- **Interfaces**: `rove QUERY --json` (versioned, stable schema) today. Next, `rove mcp`:
+  a Model Context Protocol server over stdio exposing `search` (query, filters, limit →
+  files with passages, offsets, pages, scores), `read` (path + byte or page range →
+  text), and `similar` (path → related files). Works with Claude, Cursor, and any MCP client.
+- **What agents need that people don't**: passages rather than whole files, exact
+  offsets for citation, a batch of queries per call, deterministic ordering, and low
+  enough latency to search dozens of times per task.
+- **Safety**: agents see only roots the user grants to agents (separate from indexing
+  roots), sensitive folders and types (tax, health, passwords, keys) excluded by default,
+  read-only access, and a local log of agent queries the user can review.
+- **Proof-of-concept tasks** (each becomes a demo and an eval):
+  - "When does my lease let me give notice, and how much?" Answered with a citation to
+    the clause.
+  - "Fill in this rental application from my documents." Pulls name, employer, salary,
+    and address from the CV, offer letter, and W-2, citing each one.
+  - "Total my freelance invoices this year and list unpaid ones."
+  - "What did we decide about protobuf, and who owns the follow-ups?" Across meeting notes.
+  - "Attach my latest CV to a reply to this recruiter." Chooses the newest CV, not the 2019 one.
+  - "Prepare a packet for my accountant": every tax document for 2023 in one folder.
+
+## 14. Roadmap
+
+Done: demo home corpus and labeled suite, `rove evaluate --queries`, `rove tui` with
+preview, history, and mode switching; `rove` as a single command with an auto-started
+daemon.
 
 | Phase | Scope | Exit criteria | Estimate |
 |---|---|---|---|
-| 0a | Demo home corpus + labeled queries + `evaluate --suite demo`; `rove tui` (live results, preview pane, highlights, open with Enter) on the current engine | You can search the demo home interactively and the suite runs in CI | 3–5 days |
-| 0b | Fix measured bottlenecks: snippets only for final results; basename index; mmap vectors; no bodies in RAM; read files once; mtime before hash; tuned fusion weights | Hybrid ≥ best branch on all 3 BEIR sets; hybrid p95 ≤ 30 ms and cold start ≤ 1 s at 171k files | 1 week |
-| 1 | Workspace split; query parser and filters; apps; Tantivy; language registry and `Embedder` trait; streaming IPC with cancel; pipelined parallel indexer with batched commits; CoreML embedding | §2 latency targets at 1M chunks; indexing throughput reported | 3–5 weeks |
-| 2 | launchd daemon; FSEvents watcher; tiered whole-home indexing; power awareness; more formats | Fresh install: names searchable in < 60 s | 3–4 weeks |
+| 0b | Fix measured bottlenecks: snippets only for final results; basename index with punctuation-insensitive and fuzzy matching; mmap vectors; no bodies in RAM; read files once; mtime before hash; tuned fusion weights; sentence-level preview highlights | Hybrid ≥ best branch on all 3 BEIR sets; hybrid p95 ≤ 30 ms and cold start ≤ 1 s at 171k files; demo-home misses fixed | 1 week |
+| 1a | Apps as results; query parser with type words and filters; more text formats | App and filter queries in the demo suite pass | 1 week |
+| 1b | Workspace split; Tantivy; language registry and `Embedder` trait; embedding model comparison; streaming IPC with cancel; pipelined parallel indexer with batched commits; CoreML embedding | §2 latency targets at 1M chunks; model comparison report | 3–5 weeks |
+| 1c | `rove mcp` agent interface and the proof-of-concept tasks as evals | Two demos work end to end | 1 week |
+| 2 | launchd daemon; FSEvents watcher; tiered whole-home indexing; power awareness; installer (cargo-dist, Homebrew) | Fresh install: names searchable in < 60 s | 3–4 weeks |
+| 2b | Images: thumbnails, OCR, visual search | Image queries in a real-photo suite pass | 2–3 weeks |
+| — | **First public release: terminal + agents** | | |
 | 3 | Mac GUI: panel, keyboard navigation, preview with highlights, categories | Daily-driver beta | 4–6 weeks |
-| 4 | OCR, images, more languages, network/cloud contents | — | later |
+| 4 | Voice-specific parsing (people, dates, verbs), answers above results, more languages, network/cloud contents | — | later |
