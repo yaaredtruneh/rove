@@ -153,11 +153,19 @@ Tiers make a large disk feel instantly searchable:
 - **Watcher**: FSEvents with a persisted last event ID, so a restart catches up without rescanning.
 - **Exclusions**: hidden dirs, `.git`, `node_modules`, `target`, build caches, the data dir,
   plus user rules. Source code is indexed by name by default; contents are opt-in per root.
-- **Edits**: a changed file is re-extracted in full (cheap), but chunk embeddings are
-  reused through the embedding cache below, so only chunks whose text changed are
-  re-embedded. Chunk boundaries are anchored on structure (pages, headings,
-  paragraphs) rather than a running token count from the start of the file, so a local
-  edit, such as a deleted page, changes only nearby chunks. The file's BM25 row is replaced.
+- **Edits**: a changed file is re-extracted and re-chunked in full (milliseconds). Each
+  new chunk's text is hashed and looked up in the embedding cache; matches reuse their
+  vector, and only new hashes are embedded. Old chunk rows are deleted and new rows
+  (with new offsets) inserted in one transaction; the vector store tombstones the old
+  vectors and appends new ones. No diffing of old and new chunks is needed: identical
+  text means an identical vector.
+- **Stable chunk boundaries**: for reuse to work, a local edit must not shift every later
+  boundary. Boundaries are content-defined: a chunk ends at a page break, a heading, or
+  a paragraph end chosen by a local rule (e.g. the paragraph hash, with minimum and
+  maximum sizes, as in content-defined chunking for deduplication), never by a token
+  count running from the start of the file. Boundaries re-synchronize right after the
+  edited region, so an edit changes the chunk containing it plus the neighbors whose
+  overlap includes it, typically one to three chunks. The file's BM25 row is replaced.
 - **Renames and moves**: matched by content hash and inode; the record moves, nothing is re-extracted.
 - **Courtesy**: background QoS, thermal and battery awareness, pause on low power.
 
@@ -165,7 +173,16 @@ Tiers make a large disk feel instantly searchable:
 
 Every cache key includes everything that produced the value (content hash, extractor
 or model version, index generation), so a cache can be missed but never stale.
-Benchmarks report cold-cache and warm-cache numbers separately.
+
+Benchmarks report three conditions separately:
+- **Warm**: daemon running, model loaded, index pages in RAM. Steady-state typing.
+- **Process-cold**: first search after the daemon starts (login, `rove stop`, upgrade);
+  pays model and index loading, but the OS may still have files cached.
+- **Disk-cold**: first search after a reboot or `sudo purge`; everything comes from the SSD.
+
+Rove's own result and query-embedding caches are disabled when measuring engine speed,
+so repeated benchmark queries measure the engine, not the cache; cache hit rates and
+cache-on latency are reported as a separate measurement.
 
 | Cache | Key | Saves |
 |---|---|---|
@@ -223,6 +240,19 @@ Adding a language means adding data and a registry entry, not changing the engin
 - Highlights: after retrieval, score the sentences of the best chunk(s) of the focused file
   (keyword overlap + embedding similarity) and return byte ranges for the preview.
   Offsets always refer to the extracted text, with page mapping for PDFs.
+
+### Previews
+
+Vectors hold no text. The preview reads the stored extracted text (or the original
+file) and uses the chunk's byte offsets and page to position and highlight it.
+
+- **Scrolling**: the preview requests the full extracted text (or a page window) on
+  demand and opens at the match; PgUp/PgDn and the mouse wheel scroll the whole document.
+- **Fidelity**: the terminal shows extracted text (and, later, rendered pages and images
+  through terminal graphics protocols). The Mac app renders the original file (PDFKit,
+  Quick Look) and highlights the matched text on the actual page.
+- **Editing**: previews are read-only. `e` opens the file in the user's editor at the
+  matched line (`$EDITOR +LINE`, or `code -g FILE:LINE`); the watcher reindexes on save.
 
 ## 9. Formats, apps, and images
 
