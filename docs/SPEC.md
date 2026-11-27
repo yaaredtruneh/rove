@@ -153,7 +153,30 @@ Tiers make a large disk feel instantly searchable:
 - **Watcher**: FSEvents with a persisted last event ID, so a restart catches up without rescanning.
 - **Exclusions**: hidden dirs, `.git`, `node_modules`, `target`, build caches, the data dir,
   plus user rules. Source code is indexed by name by default; contents are opt-in per root.
+- **Edits**: a changed file is re-extracted in full (cheap), but chunk embeddings are
+  reused through the embedding cache below, so only chunks whose text changed are
+  re-embedded. Chunk boundaries are anchored on structure (pages, headings,
+  paragraphs) rather than a running token count from the start of the file, so a local
+  edit, such as a deleted page, changes only nearby chunks. The file's BM25 row is replaced.
+- **Renames and moves**: matched by content hash and inode; the record moves, nothing is re-extracted.
 - **Courtesy**: background QoS, thermal and battery awareness, pause on low power.
+
+### Caches
+
+Every cache key includes everything that produced the value (content hash, extractor
+or model version, index generation), so a cache can be missed but never stale.
+Benchmarks report cold-cache and warm-cache numbers separately.
+
+| Cache | Key | Saves |
+|---|---|---|
+| Extracted text | content hash + extractor version | Re-parsing on rename, move, or chunker/model change |
+| Chunk embeddings | model id + hash of chunk text | Re-embedding unchanged chunks after edits; most of indexing cost |
+| Query embeddings | model id + query text (in-memory LRU) | A few ms per keystroke when backspacing or recalling history |
+| Results | query + mode + filters + generation (in-memory LRU) | Repeated queries; cleared when the index changes |
+| Previews | path + content hash | Thumbnails, rendered pages, highlight ranges |
+
+Index files are memory-mapped, so the OS page cache keeps hot data in RAM without a
+separate cache.
 - **Embeddings** run on CoreML (Neural Engine) when available, CPU otherwise.
 
 ## 6. Storage
@@ -281,6 +304,12 @@ the daemon if needed (replacing one from a different build); `rove stop` stops i
 | ⏎ / ^O | Open / reveal in Finder |
 | ⇥ / ⇧⇥ | Next / previous mode: hybrid, name, text, semantic |
 | esc, ^U, ^W | Clear (esc again quits), clear, delete word |
+
+**Folders sidebar** (`^B`): a collapsible panel listing indexed roots as a tree, each
+with its state (indexed with file count, indexing with progress, failures, excluded).
+Space toggles a folder in or out of the index, `a` adds a folder, and ⏎ scopes the
+search to that folder. The footer always shows a one-line summary, e.g.
+"12,431 files · indexing Downloads 43%".
 
 History stores searches that led somewhere (opened, revealed, cleared with results, or
 active at quit), newest last, deduplicated, at most 500, in the private data directory.

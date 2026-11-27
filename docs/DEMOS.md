@@ -46,6 +46,7 @@ keeps working. Status: idea → scripted → recorded.
 
 | Demo | Shows | Status |
 |---|---|---|
+| **Expense receipts**: the agent lists corporate-card charges missing receipts (e.g. via Ramp's API), finds each receipt with Rove by merchant, amount, and date (PDF in Downloads, emailed invoice, photo of a paper receipt via OCR), uploads it, and fills in the memo and category | Rove as the "find" step in a real workflow; amounts and dates as signals | idea, flagship |
 | "When can I give notice on my lease, and how much?" with a citation | Grounded answers from personal files | idea |
 | "Fill in this rental application from my documents" | Multi-document extraction with citations | idea |
 | "Total my freelance invoices this year and list unpaid ones" | Many searches + reading tables | idea |
