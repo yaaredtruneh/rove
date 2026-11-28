@@ -45,11 +45,13 @@ straight through.
 
 ## One-time setup
 
-- [ ] Create the GitHub repository and push (`gh repo create`).
-- [ ] Settings → General: allow auto-merge.
-- [ ] Settings → Rules: require the `check --full` status on `main` (public repository,
-      or GitHub Pro for a private one); without it auto-merge doesn't wait for CI.
-- [ ] Install the GitHub mobile app or turn on email notifications for mentions.
+- [x] Create the GitHub repository and push (`gh repo create`).
+- [x] Settings → General: allow auto-merge, squash merges only, delete merged branches.
+- [x] Settings → Rules: require the `check --full` status on `main` and block force-pushes
+      and deletion (public repository, or GitHub Pro for a private one); without it
+      auto-merge doesn't wait for CI. Nobody bypasses it, so every change is a pull request.
+- [ ] Notifications: on the repository page, Watch → All activity; in Settings →
+      Notifications, choose email, the GitHub mobile app, or both.
 - [ ] Connect the repository to Cursor (cloud agents and `@cursor` comments).
 - [ ] Make Rove build on Linux, where cloud agents run (the daemon's peer-credential
       calls are macOS-only today).
