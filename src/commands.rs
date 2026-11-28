@@ -89,17 +89,11 @@ pub fn setup(dir: &Path, threads: usize) -> Result<bool> {
     }
     if !plan.add.is_empty() || plan.excludes != excludes {
         let report = index(dir, &plan.roots, threads, Some((&home, plan.estimate)))?;
-        let failed = match report.failures.len() {
-            0 => String::new(),
-            n => format!(
-                " {n} could not be read (for example scanned PDFs or locked folders) \
-                 and are found by name only; details: rove status"
-            ),
-        };
         eprintln!(
-            "Indexed {} files in {:.1} s.{failed}",
+            "Indexed {} files in {:.1} s.{}",
             thousands(report.files_seen),
-            report.elapsed_ms / 1000.
+            report.elapsed_ms / 1000.,
+            unreadable(report.failures.len())
         );
     }
     Ok(!plan.roots.is_empty())
@@ -117,12 +111,23 @@ pub fn index_command(dir: &Path, paths: Vec<PathBuf>, threads: usize) -> Result<
         "no folders chosen yet; run `rove setup` or `rove index PATH...`"
     );
     let report = index(dir, &paths, threads, None)?;
-    ensure!(
-        report.failures.is_empty(),
-        "{} files failed; successful changes committed; prior contents retained and marked stale",
-        report.failures.len()
-    );
+    if io::stderr().is_terminal() && !report.failures.is_empty() {
+        eprintln!("{}", unreadable(report.failures.len()).trim_start());
+    }
     Ok(())
+}
+
+/// Unreadable files are normal on a real disk, so they are reported, never an error: each
+/// is still found by name, and one that was read before keeps its old text, marked stale.
+fn unreadable(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(
+            " {} could not be read (for example scanned PDFs or locked files) \
+             and are found by name only; details: rove status",
+            thousands(n)
+        ),
+    }
 }
 
 /// Indexes `paths`, downloading the model first if needed. With `screen` (home folder,

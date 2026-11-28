@@ -281,7 +281,12 @@ fn failed_files_keep_their_last_good_results(f: &Fixture) {
     fs::write(f.root.join("archive.pdf"), b"corrupt PDF").unwrap();
     fs::write(f.root.join("new-corrupt.pdf"), b"also corrupt").unwrap();
     let failed = command(&f.data, &["index", f.root()]);
-    assert!(!failed.status.success());
+    assert!(
+        failed.status.success(),
+        "unreadable files are reported, not an error"
+    );
+    let report: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(report["failures"].as_array().map(Vec::len), Some(2));
     let old = query(&f.data, "Second World War", Mode::Text);
     assert!(find(&old, "archive.pdf").is_some_and(|h| h.stale));
     let new = query(&f.data, "new-corrupt", Mode::Name);

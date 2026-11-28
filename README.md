@@ -169,8 +169,9 @@ separately from steady-state benchmarks. An unchanged
 reindex still updates the freshness timestamp and generation.
 
 Failed extraction preserves prior searchable contents and marks them stale. A newly
-failed file remains discoverable by filename. Errors appear in stderr and `status`;
-the command exits nonzero even when successful files were committed. Traversal failures
+failed file remains discoverable by filename. Unreadable files are counted on stderr
+and listed by `rove status`, and `rove index` still succeeds: on a real disk some files
+(scanned PDFs, locked documents) always fail, so they are not an error. Traversal failures
 abort publication rather than interpreting an unreadable subtree as deleted files.
 Reindex a parent/root again to detect a file deleted outside an otherwise selected root.
 
