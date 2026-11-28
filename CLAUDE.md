@@ -18,6 +18,8 @@ modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadm
 | `target/release/rove --data-dir .rove-demo "query"` | Run it on the demo folder (`scripts/demo.sh` indexes it). |
 | `scripts/drive_tui.py .rove-demo "query" OPT-DOWN` | Type into the real search screen and print it. |
 
+Pull requests merge automatically once CI (`scripts/check.sh --full`) passes.
+
 ## Never
 
 - Send file contents, names or queries off the machine; inference is local.

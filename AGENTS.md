@@ -8,7 +8,8 @@ These rules apply to every project; `CLAUDE.md` adds what is specific to this on
 2. **Ship.** Once the plan is approved, follow the `ship` skill: implement, `verify`,
    `code-review` (at most two passes), `simplify` (once), `verify` again, open a draft
    pull request.
-3. **Iterate.** The user reviews the pull request; each comment starts the loop again.
+3. **Merge.** `CLAUDE.md` says whether pull requests merge automatically once CI passes
+   or wait for the user. Each review comment starts the loop again.
 4. **Learn.** Corrections become tests, checks or lessons (below), so the next loop
    starts better.
 
@@ -37,7 +38,9 @@ good: format, lint, type check, then tests, cheapest first. `--fast` skips the t
 - Weaken a check to make a change pass (a test, a baseline, a lint, a hook) without
   saying so.
 - Fix a flaky test with a sleep or a retry; find the cause, or delete it and say why.
-- Force-push, merge your own pull request, or use forced cleanups.
+- Force-push, merge before CI passes, or use forced cleanups.
+- Let a pull request that changes the checks themselves (CI, `scripts/check.sh`,
+  baselines, `AGENTS.md`, `CLAUDE.md`, skills, hooks) merge without the user.
 
 ## Code
 

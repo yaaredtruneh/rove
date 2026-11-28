@@ -13,7 +13,8 @@ description: Takes an approved plan to a pull request - implement, verify, revie
 5. Run the `verify` skill again.
 6. Commit (message as `AGENTS.md` describes under Done means), push the branch, and open
    a pull request with `gh pr create --fill`.
-7. Watch CI with `gh pr checks --watch`. Fix and push, at most three times for the same
+7. If `CLAUDE.md` says pull requests merge automatically, run
+   `gh pr merge --auto --squash`, unless the pull request changes the checks themselves
+   (see Never in `AGENTS.md`); then leave it for the user and say so.
+8. Watch CI with `gh pr checks --watch`. Fix and push, at most three times for the same
    failure; then stop and report what you tried.
-
-Never merge; the user merges.
