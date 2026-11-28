@@ -19,9 +19,9 @@ use std::{
     time::Duration,
 };
 
-const ACCENT: Color = Color::Rgb(122, 162, 247);
-const DIM: Color = Color::Rgb(110, 115, 135);
-const MARK: Color = Color::Rgb(255, 214, 102);
+pub(crate) const ACCENT: Color = Color::Rgb(122, 162, 247);
+pub(crate) const DIM: Color = Color::Rgb(110, 115, 135);
+pub(crate) const MARK: Color = Color::Rgb(255, 214, 102);
 
 const HISTORY_LIMIT: usize = 500;
 
@@ -543,14 +543,14 @@ fn file_name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn tilde(path: &Path, home: Option<&Path>) -> String {
+pub(crate) fn tilde(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
 }
 /// Keep the most specific (trailing) path components that fit in `width` columns.
-fn elide_front(path: &str, width: usize) -> String {
+pub(crate) fn elide_front(path: &str, width: usize) -> String {
     if path.chars().count() <= width {
         return path.to_owned();
     }

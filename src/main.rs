@@ -104,23 +104,52 @@ fn saved_roots(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-/// Returns false if the user chose nothing new.
+/// Folder screen, then removal and indexing. Returns true if there is something to search.
 fn setup(dir: &std::path::Path, threads: usize) -> Result<bool> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?);
-    let chosen = rove::setup::choose(&home, &saved_roots(dir)?)?;
-    if chosen.is_empty() {
+    let indexed = saved_roots(dir)?;
+    let Some(plan) = rove::setup::choose(&home, &indexed)? else {
         return Ok(false);
+    };
+    if !plan.remove.is_empty() {
+        let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
+        let identity = model::Lazy::new(&dir.join("model"), threads)?.identity;
+        let n = ingest::remove_roots(dir, &plan.remove, &identity)?;
+        eprintln!(
+            "Removed {} folders ({} files) from search.",
+            plan.remove.len(),
+            rove::setup::thousands(n)
+        );
     }
-    index(dir, &chosen, threads)?;
-    Ok(true)
+    if !plan.add.is_empty() {
+        let report = index(dir, &plan.add, threads, Some((&home, plan.estimate)))?;
+        eprintln!(
+            "Indexed {} files in {:.1} s.{}",
+            rove::setup::thousands(report.files_seen),
+            report.elapsed_ms / 1000.,
+            if report.failures.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {} could not be read (for example scanned PDFs) and are found by name only; details: rove status",
+                    report.failures.len()
+                )
+            }
+        );
+    }
+    Ok(!saved_roots(dir)?.is_empty())
 }
 
-fn index(dir: &std::path::Path, paths: &[PathBuf], threads: usize) -> Result<ingest::IndexReport> {
+/// Indexes `paths`. With `screen`, shows full-screen progress (home, estimated files);
+/// otherwise prints a progress line to a terminal or a JSON report to a pipe.
+fn index(
+    dir: &std::path::Path,
+    paths: &[PathBuf],
+    threads: usize,
+    screen: Option<(&std::path::Path, Option<usize>)>,
+) -> Result<ingest::IndexReport> {
     store::private_dir(dir)?;
-    let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-    }
+    let lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
     for path in paths {
         ensure!(path.is_dir(), "cannot access root {}", path.display());
     }
@@ -129,25 +158,51 @@ fn index(dir: &std::path::Path, paths: &[PathBuf], threads: usize) -> Result<ing
         model::fetch(&dir.join("model"))?;
     }
     let mut model = model::Lazy::new(&dir.join("model"), threads)?;
-    let report = ingest::index(dir, paths, &mut model)?;
-    if io::IsTerminal::is_terminal(&io::stderr()) {
-        eprintln!(
-            "Indexed {} files: {} new or changed, {} removed, {} failed ({:.1} s).",
-            report.files_seen,
-            report.updated,
-            report.removed,
-            report.failures.len(),
-            report.elapsed_ms / 1000.
-        );
-        if !report.failures.is_empty() {
-            eprintln!(
-                "Files that failed (for example scanned PDFs without text) are still found by name. \
-                 Details: rove status"
-            );
+    let tty = io::IsTerminal::is_terminal(&io::stderr());
+    let report = match screen {
+        Some((home, estimate)) if tty => {
+            let (dir, paths) = (dir.to_owned(), paths.to_owned());
+            rove::setup::indexing(home, estimate, move |progress| {
+                let _lock = lock;
+                ingest::index(&dir, &paths, &mut model, progress)
+            })?
         }
-    } else {
-        eprintln!("{}", serde_json::to_string_pretty(&report)?);
-    }
+        _ => {
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
+            let mut line = |s: &ingest::Status| {
+                if tty {
+                    if s.saving {
+                        eprint!(
+                            "\r\x1b[2KSaving: {} new or changed files, {} passages",
+                            s.changed, s.chunks
+                        );
+                    } else {
+                        eprint!(
+                            "\r\x1b[2KIndexing: {} files checked, {} new or changed",
+                            s.checked, s.changed
+                        );
+                    }
+                }
+            };
+            let report = ingest::index(dir, paths, &mut model, &mut line)?;
+            drop(lock);
+            if tty {
+                eprintln!(
+                    "\r\x1b[2KIndexed {} files: {} new or changed, {} removed, {} failed ({:.1} s).",
+                    report.files_seen,
+                    report.updated,
+                    report.removed,
+                    report.failures.len(),
+                    report.elapsed_ms / 1000.
+                );
+            } else {
+                eprintln!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            report
+        }
+    };
     Ok(report)
 }
 
@@ -181,7 +236,7 @@ fn run() -> Result<()> {
                 !paths.is_empty(),
                 "no folders chosen yet; run `rove setup` or `rove index PATH...`"
             );
-            let report = index(&dir, &paths, threads)?;
+            let report = index(&dir, &paths, threads, None)?;
             ensure!(
                 report.failures.is_empty(),
                 "{} files failed; successful changes committed; prior contents retained and marked stale",
@@ -189,8 +244,10 @@ fn run() -> Result<()> {
             );
         }
         Some(Cmd::Setup) => {
+            store::private_dir(&dir)?;
             if setup(&dir, threads)? {
-                eprintln!("Next: rove");
+                daemon::ensure_running(&dir, threads)?;
+                rove::tui::run(&dir, cli.limit.into())?;
             }
         }
         Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,

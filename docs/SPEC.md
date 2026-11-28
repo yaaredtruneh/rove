@@ -127,6 +127,24 @@ Each Rove gets better for its user, entirely on the device:
 
 History never leaves the machine and is cleared with the index.
 
+### Commands
+
+The search box also runs quick commands, like a launcher. Read-only commands answer as
+you type; anything that changes the system needs Enter, and destructive ones a
+confirmation. A `>` prefix runs any shell command with its output in the preview.
+
+| Group | Examples |
+|---|---|
+| This Mac | `whoami`, `date`, "time in tokyo", `uptime`, battery, disk space, macOS version, hostname |
+| Network | `ping HOST` (live), local and public IP, Wi-Fi network, DNS lookup, "port 3000" (which process) |
+| Calculate | `2*(3+4)`, "15% of 80", "5 km in miles", "0x1f in decimal", dates ("days until dec 25") |
+| Apps and processes | Quit or force-quit an app, top CPU and memory users, "kill port 3000" |
+| System actions | Lock screen, sleep, empty Trash, dark mode, volume and mute, eject disks, Wi-Fi and Bluetooth on/off |
+| Files | Latest download, recent files, copy path, open in Terminal / VS Code / Finder, Quick Look |
+| Developer | `git status` of a repository result, `> any shell command` |
+| Words | Define a word (macOS dictionary, offline), spelling, web search fallback ("g QUERY") |
+| Clipboard | Clipboard history and snippets (opt-in, stored locally) |
+
 ## 5. Indexing
 
 The index is persistent: it lives in `~/Library/Application Support/Rove` and survives
@@ -539,6 +557,7 @@ paths re-checks the chosen folders; no-change re-index skips loading the model (
 | 1e Instant answers | CoreML embedding, query-embedding cache, answer-passage reranker, streaming results with cancel | Semantic results land as fast as names; "why did the robots stop reporting position" highlights the cause | 2–3 weeks |
 | 1f Signals | Dates, locations, document classes, download source, Finder tags, sender, open history; query chips | "the PDF Sam sent me last week"; "tax return 2017" | 1–2 weeks |
 | 1g Agents | `rove read`, agent skill file, `rove mcp`; read-only, granted roots, logged | Claude fills a rental application from your documents, with citations | 1 week |
+| 1h Commands | Quick commands typed into the same search box, results shown in the preview (see §4 "Commands") | "ping google.com" shows live latency in the preview; "port 3000" → the process, Enter to quit it | 1–2 weeks |
 | v1 | Signed installer (cargo-dist, Homebrew, curl); settings; crash and error reporting that stays local; launch video in `docs/DEMOS.md` works end to end | A stranger installs it and finds a file in under a minute | 1–2 weeks |
 | 2 | Scale and breadth: 1M+ chunks, workspace split, language registry, embedding model comparison, audio (music tags, transcripts), daily-driver GUI polish | — | after v1 |
 | 3 | Everywhere: phone and voice, cloud contents, learning from use, answers above results | — | later |

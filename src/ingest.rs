@@ -306,45 +306,44 @@ pub struct IndexReport {
     pub elapsed_ms: f64,
     pub generation: u64,
 }
-/// One self-overwriting status line on stderr, only when a person is watching.
-struct Progress {
-    tty: bool,
+/// Progress of an index run, reported at most every 100 ms and once before saving.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub checked: usize,
+    pub changed: usize,
+    pub chunks: usize,
+    pub saving: bool,
+    pub path: PathBuf,
+}
+
+struct Throttle<'a> {
+    report: &'a mut dyn FnMut(&Status),
     last: Option<Instant>,
 }
-impl Progress {
-    fn new() -> Self {
-        use std::io::IsTerminal;
-        Self {
-            tty: std::io::stderr().is_terminal(),
-            last: None,
-        }
-    }
-    fn show(&mut self, line: impl FnOnce() -> String) {
-        if self.tty
-            && self
-                .last
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+impl Throttle<'_> {
+    fn show(&mut self, status: impl FnOnce() -> Status) {
+        if self
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
         {
-            self.force(line());
-        }
-    }
-    fn force(&mut self, line: String) {
-        if self.tty {
-            eprint!("\r\x1b[2K{line}");
+            (self.report)(&status());
             self.last = Some(Instant::now());
-        }
-    }
-    fn clear(&mut self) {
-        if self.tty && self.last.is_some() {
-            eprint!("\r\x1b[2K");
         }
     }
 }
 
-pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexReport> {
+pub fn index(
+    dir: &Path,
+    roots: &[PathBuf],
+    model: &mut Lazy,
+    progress: &mut dyn FnMut(&Status),
+) -> Result<IndexReport> {
     ensure!(!roots.is_empty(), "select at least one root");
     let started = Instant::now();
-    let mut progress = Progress::new();
+    let mut progress = Throttle {
+        report: progress,
+        last: None,
+    };
     let mut conn = store::open(dir)?;
     let mut report = IndexReport::default();
     let expected_generation = store::get(&conn, "generation")?.context("missing generation")?;
@@ -416,12 +415,12 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexRep
                 continue;
             }
             report.files_seen += 1;
-            progress.show(|| {
-                format!(
-                    "Indexing: {} files checked, {} new or changed",
-                    report.files_seen,
-                    pending.len() + failed.len()
-                )
+            progress.show(|| Status {
+                checked: report.files_seen,
+                changed: pending.len() + failed.len(),
+                chunks: report.chunks,
+                saving: false,
+                path: path.clone(),
             });
             let prepare = (|| -> Result<Option<Pending>> {
                 let meta = if supported(&path) {
@@ -529,20 +528,19 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexRep
                 Ok(None) => report.unchanged += 1,
                 Err(e) => {
                     let message = format!("{}: {e:#}", path.display());
-                    if !progress.tty {
-                        eprintln!("{message}");
-                    }
                     report.failures.push(message.clone());
                     failed.push((path, message));
                 }
             }
         }
     }
-    progress.force(format!(
-        "Saving: {} new or changed files, {} passages",
-        pending.len(),
-        report.chunks
-    ));
+    (progress.report)(&Status {
+        checked: report.files_seen,
+        changed: pending.len() + failed.len(),
+        chunks: report.chunks,
+        saving: true,
+        path: PathBuf::new(),
+    });
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Concurrent indexers could have prepared against different snapshots. Reject instead
     // of publishing changes against a generation they did not observe.
@@ -640,7 +638,57 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexRep
     crate::fulltext::FullText::open_or_create(dir)?
         .apply(&reader, &before, &after, &updated, &removed)?;
     crate::snapshot::refresh(dir, &model.identity)?;
-    progress.clear();
     report.elapsed_ms = crate::bench::elapsed(started);
     Ok(report)
+}
+
+/// Stops searching `removed` roots: deletes their files from the index, except files
+/// that are also inside a root that stays. Returns the number of files removed.
+pub fn remove_roots(dir: &Path, removed: &[PathBuf], identity: &str) -> Result<usize> {
+    let mut conn = store::open(dir)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let before = crate::snapshot::key(&tx, identity)?;
+    let roots: Vec<PathBuf> = {
+        let mut stmt = tx.prepare("SELECT path FROM roots")?;
+        stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| r.map(store::from_bytes))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let kept: Vec<&PathBuf> = roots.iter().filter(|r| !removed.contains(r)).collect();
+    let gone = |path: &Path| {
+        removed.iter().any(|r| path.starts_with(r)) && !kept.iter().any(|r| path.starts_with(r))
+    };
+    let files: Vec<(i64, PathBuf)> = {
+        let mut stmt = tx.prepare("SELECT id,path FROM files")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, store::from_bytes(r.get(1)?))))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut ids = Vec::new();
+    for (id, path) in files.iter().filter(|(_, p)| gone(p)) {
+        tx.execute("DELETE FROM files WHERE id=?1", [id])?;
+        tx.execute(
+            "DELETE FROM failures WHERE path=?1",
+            [store::path_bytes(path)],
+        )?;
+        ids.push(*id);
+    }
+    for root in removed {
+        tx.execute("DELETE FROM roots WHERE path=?1", [store::path_bytes(root)])?;
+    }
+    let generation: u64 = store::get(&tx, "generation")?
+        .context("missing generation")?
+        .parse()?;
+    store::set(&tx, "generation", &(generation + 1).to_string())?;
+    let after = crate::snapshot::key(&tx, identity)?;
+    tx.commit()?;
+    drop(conn);
+    crate::fulltext::FullText::open_or_create(dir)?.apply(
+        &store::read(dir)?,
+        &before,
+        &after,
+        &[],
+        &ids,
+    )?;
+    crate::snapshot::refresh(dir, identity)?;
+    Ok(ids.len())
 }

@@ -307,3 +307,39 @@ fn source_files_are_extracted_as_utf8_without_rewriting() {
     std::fs::write(&path, [0xff, 0xfe]).unwrap();
     assert!(ingest::extract(&path).is_err());
 }
+
+#[test]
+fn removing_a_folder_keeps_files_still_inside_another_chosen_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = store::open(dir.path()).unwrap();
+    store::set(&c, "model", "test").unwrap();
+    for root in ["/home/old", "/home/old/keep"] {
+        c.execute("INSERT INTO roots VALUES(?1,0)", [root.as_bytes()])
+            .unwrap();
+    }
+    for path in ["/home/old/a.txt", "/home/old/keep/b.txt", "/home/other.txt"] {
+        c.execute(
+            "INSERT INTO files(path,display_path,ext,hash,size,modified,body,pages) VALUES(?1,?2,'txt','h',1,1,'','[]')",
+            rusqlite::params![path.as_bytes(), path],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let removed =
+        rove::ingest::remove_roots(dir.path(), &[PathBuf::from("/home/old")], "test").unwrap();
+    assert_eq!(removed, 1);
+    let c = store::read(dir.path()).unwrap();
+    let left: Vec<String> = c
+        .prepare("SELECT display_path FROM files ORDER BY path")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(left, ["/home/old/keep/b.txt", "/home/other.txt"]);
+    let roots: i64 = c
+        .query_row("SELECT count(*) FROM roots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(roots, 1);
+    assert_eq!(store::get(&c, "generation").unwrap().as_deref(), Some("1"));
+}
