@@ -149,7 +149,7 @@ pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Cand
     const DIM: usize = crate::model::DIM;
     let codes = s.vectors.codes().as_chunks::<DIM>().0;
     let scales = s.vectors.scales();
-    let (query, query_scale) = crate::quantize(q);
+    let (query, query_scale) = crate::vector::quantize(q);
     let mut scores = vec![f32::NEG_INFINITY; s.passages.len()];
     let slice = s.passages.len().div_ceil(SCAN_THREADS).max(SCAN_SLICE);
     std::thread::scope(|scope| {
@@ -160,7 +160,9 @@ pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Cand
                 for (j, o) in out.iter_mut().enumerate() {
                     let i = base + j;
                     if allowed[s.passages[i].file] {
-                        *o = crate::dot_i8(query, &codes[i]) as f32 * query_scale * scales[i];
+                        *o = crate::vector::dot_i8(query, &codes[i]) as f32
+                            * query_scale
+                            * scales[i];
                     }
                 }
             });
@@ -188,7 +190,7 @@ pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Cand
             s.passages_of(c.file)
                 .map(|i| Candidate {
                     file: c.file,
-                    score: crate::dot(q, s.vector(i)),
+                    score: crate::vector::dot(q, s.vector(i)),
                     passage: Some(i),
                 })
                 .max_by(|a, b| a.score.total_cmp(&b.score).then(b.passage.cmp(&a.passage)))
@@ -362,7 +364,7 @@ fn hit(
                     .map(|i| (s.passages[i].start, s.passages[i].end))
                     .collect();
                 let scores: Vec<f32> = match q {
-                    Some(q) => ids.map(|i| crate::dot(q, s.vector(i))).collect(),
+                    Some(q) => ids.map(|i| crate::vector::dot(q, s.vector(i))).collect(),
                     None => Vec::new(),
                 };
                 excerpt_range(&body, &ranges, terms, &scores)

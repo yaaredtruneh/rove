@@ -1,6 +1,6 @@
 use crate::{
-    dot,
     model::{DIM, Model, REVISION},
+    vector::dot,
 };
 use anyhow::{Result, ensure};
 use serde_json::json;

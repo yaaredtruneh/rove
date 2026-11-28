@@ -1,13 +1,62 @@
-use anyhow::{Result, ensure};
-use rusqlite::{Connection, OpenFlags};
+//! The SQLite index: the source of truth for everything Rove knows.
+//!
+//! Tables: `files` (one row per indexed file, with its extracted text), `chunks`
+//! (passages and their vectors), `failures` (files that could not be read, with why),
+//! `roots` and `excludes` (the folders chosen in setup), and `meta` (schema version,
+//! model identity, and the generation number). Every published change increments the
+//! generation; the search files (`snapshot.bin`, `text/`) record the generation they
+//! were built from, so a stale one is detected and rebuilt rather than trusted.
+//!
+//! Paths are stored as raw bytes: macOS paths need not be valid UTF-8.
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
+    ffi::OsString,
     fs,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::PermissionsExt,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
 
+/// Bumped when the tables change incompatibly.
 pub const SCHEMA: &str = "1";
+
+const TABLES: &str = "
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files(
+    id INTEGER PRIMARY KEY,
+    path BLOB UNIQUE NOT NULL,
+    display_path TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    modified INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    pages TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chunks(
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    start INTEGER NOT NULL,
+    end INTEGER NOT NULL,
+    page INTEGER,
+    page_end INTEGER,
+    vector BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS failures(path BLOB PRIMARY KEY, error TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS roots(path BLOB PRIMARY KEY, indexed_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS excludes(path BLOB PRIMARY KEY);
+";
+
+/// Creates the data directory readable only by this user.
 pub fn private_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
         ensure!(
@@ -19,6 +68,8 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
+
+/// Opens (creating if needed) the index for writing.
 pub fn open(dir: &Path) -> Result<Connection> {
     private_dir(dir)?;
     let path = dir.join("index.sqlite3");
@@ -26,15 +77,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
     let conn = Connection::open(&path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path BLOB UNIQUE NOT NULL,display_path TEXT NOT NULL,ext TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,body TEXT NOT NULL,pages TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,start INTEGER NOT NULL,end INTEGER NOT NULL,page INTEGER,page_end INTEGER,vector BLOB NOT NULL);
-CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, tokenize='unicode61');
-CREATE TABLE IF NOT EXISTS failures(path BLOB PRIMARY KEY,error TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS roots(path BLOB PRIMARY KEY,indexed_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS excludes(path BLOB PRIMARY KEY);")?;
+    conn.execute_batch(TABLES)?;
     if let Some(schema) = get(&conn, "schema")? {
         ensure!(
             schema == SCHEMA,
@@ -46,6 +89,8 @@ CREATE TABLE IF NOT EXISTS excludes(path BLOB PRIMARY KEY);")?;
     }
     Ok(conn)
 }
+
+/// Opens an existing index read-only.
 pub fn read(dir: &Path) -> Result<Connection> {
     let conn =
         Connection::open_with_flags(dir.join("index.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -57,29 +102,70 @@ pub fn read(dir: &Path) -> Result<Connection> {
     );
     Ok(conn)
 }
+
+/// A `meta` value.
 pub fn get(conn: &Connection, key: &str) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
     Ok(conn
         .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
         .optional()?)
 }
+
+/// Sets a `meta` value.
 pub fn set(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
-        "INSERT INTO meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        "INSERT INTO meta VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [key, value],
     )?;
     Ok(())
 }
+
+/// The current generation number.
+pub fn generation(conn: &Connection) -> Result<u64> {
+    Ok(get(conn, "generation")?
+        .context("missing generation")?
+        .parse()?)
+}
+
+/// A path as stored.
 pub fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
+
+/// A stored path.
 pub fn from_bytes(bytes: Vec<u8>) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    std::ffi::OsString::from_vec(bytes).into()
+    OsString::from_vec(bytes).into()
 }
+
+/// The paths returned by a query whose only column is a path.
+pub fn paths(conn: &Connection, sql: &str) -> Result<Vec<PathBuf>> {
+    let mut stmt = conn.prepare(sql)?;
+    let paths = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .map(|r| r.map(from_bytes))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(paths)
+}
+
+/// Deletes a file's row (its chunks cascade) and any failure recorded for it.
+/// Returns the deleted row id.
+pub fn remove_file(conn: &Connection, path: &Path) -> Result<Option<i64>> {
+    let id = conn
+        .query_row(
+            "DELETE FROM files WHERE path=?1 RETURNING id",
+            [path_bytes(path)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    conn.execute("DELETE FROM failures WHERE path=?1", [path_bytes(path)])?;
+    Ok(id)
+}
+
+/// A vector as stored: little-endian f32s.
 pub fn vector_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
+
+/// A stored vector, checked for the model's dimension and finite values.
 pub fn decode_vector(bytes: &[u8]) -> Result<Vec<f32>> {
     ensure!(
         bytes.len() == crate::model::DIM * 4,
@@ -106,12 +192,7 @@ pub fn excludes(conn: &Connection) -> Result<Vec<PathBuf>> {
     if !exists {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare("SELECT path FROM excludes ORDER BY path")?;
-    let paths = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-        .map(|r| r.map(from_bytes))
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(paths)
+    paths(conn, "SELECT path FROM excludes ORDER BY path")
 }
 
 /// Replaces the excluded folders.

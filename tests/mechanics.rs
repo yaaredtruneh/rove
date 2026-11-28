@@ -1,6 +1,6 @@
 use rove::{
+    extract::Extracted,
     fulltext::FullText,
-    ingest::{self, Extracted},
     model::DIM,
     search::{self, Candidate, File, Mode, Passage, Request, Snapshot},
     store,
@@ -169,7 +169,7 @@ fn paragraph_chunks_preserve_unicode_offsets_and_cover_every_token() {
         text: text.clone(),
         pages: vec![0, text.len() / 2],
     };
-    let chunks = ingest::chunk(&t, &e, "Notes").unwrap();
+    let chunks = rove::chunk::chunk(&t, &e, "Notes").unwrap();
     assert!(chunks.len() > 3);
     assert_eq!(chunks.first().unwrap().start, 0);
     assert_eq!(chunks.last().unwrap().end, text.trim_end().len());
@@ -186,7 +186,7 @@ fn paragraph_chunks_preserve_unicode_offsets_and_cover_every_token() {
 fn headings_split_unrelated_short_sections() {
     let t = tokenizer();
     let e=Extracted{text:"# Education\nPrinceton University computer science\n\n# Experience\nMeta software engineer".into(),pages:vec![]};
-    let chunks = ingest::chunk(&t, &e, "CV").unwrap();
+    let chunks = rove::chunk::chunk(&t, &e, "CV").unwrap();
     assert_eq!(chunks.len(), 2);
     assert!(!e.text[chunks[0].start..chunks[0].end].contains("Meta"));
     assert!(e.text[chunks[1].start..chunks[1].end].contains("Meta"));
@@ -194,7 +194,7 @@ fn headings_split_unrelated_short_sections() {
 #[test]
 fn docx_entities_paragraphs_and_tables_preserve_text() {
     let xml = r#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Research &amp; development &#233;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Princeton</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#;
-    let text = ingest::docx_text(xml).unwrap();
+    let text = rove::extract::docx_text(xml).unwrap();
     assert!(text.contains("Research & development é\n\n"));
     assert!(text.contains("Princeton"));
     assert!(text.contains('\t'));
@@ -223,11 +223,11 @@ fn corruption_and_size_limits_are_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.pdf");
     std::fs::write(&path, b"not a PDF").unwrap();
-    assert!(ingest::extract(&path).is_err());
+    assert!(rove::extract::extract(&path).is_err());
     let text = dir.path().join("huge.txt");
     let f = std::fs::File::create(&text).unwrap();
-    f.set_len(ingest::MAX_INPUT + 1).unwrap();
-    assert!(ingest::extract(&text).is_err());
+    f.set_len(rove::extract::MAX_INPUT + 1).unwrap();
+    assert!(rove::extract::extract(&text).is_err());
 }
 #[test]
 fn locks_are_exclusive_and_private() {
@@ -256,10 +256,10 @@ fn schema_and_vector_storage_roundtrip() {
 #[test]
 fn pdf_pages_and_docx_offsets_are_extractable() {
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents");
-    let pdf = ingest::extract(&base.join("archive-017.pdf")).unwrap();
+    let pdf = rove::extract::extract(&base.join("archive-017.pdf")).unwrap();
     assert_eq!(pdf.pages.len(), 2);
     assert!(pdf.text[pdf.pages[1]..].contains("Second World War"));
-    let docx = ingest::extract(&base.join("resume.docx")).unwrap();
+    let docx = rove::extract::extract(&base.join("resume.docx")).unwrap();
     assert!(docx.text.contains("Princeton University"));
     assert!(docx.text.contains("Meta"));
     assert!(docx.pages.is_empty());
@@ -300,12 +300,12 @@ fn source_files_are_extracted_as_utf8_without_rewriting() {
     ] {
         let path = dir.path().join(name);
         std::fs::write(&path, text).unwrap();
-        assert!(ingest::supported(&path));
-        assert_eq!(ingest::extract(&path).unwrap().text, text);
+        assert!(rove::extract::supported(&path));
+        assert_eq!(rove::extract::extract(&path).unwrap().text, text);
     }
     let path = dir.path().join("invalid.py");
     std::fs::write(&path, [0xff, 0xfe]).unwrap();
-    assert!(ingest::extract(&path).is_err());
+    assert!(rove::extract::extract(&path).is_err());
 }
 
 #[test]

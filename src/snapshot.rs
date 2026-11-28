@@ -97,7 +97,7 @@ impl From<Vec<f32>> for Vectors {
         let mut codes = Vec::with_capacity(exact.len());
         let mut scales = Vec::with_capacity(exact.len() / DIM);
         for v in exact.chunks(DIM) {
-            let (c, s) = crate::quantize(v);
+            let (c, s) = crate::vector::quantize(v);
             codes.extend(c);
             scales.push(s);
         }
