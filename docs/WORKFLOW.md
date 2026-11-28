@@ -5,10 +5,10 @@ this page is for the person.
 
 ```mermaid
 flowchart TD
-    plan["1. YOU: plan with the agent (Plan mode)"] -->|approve plan + auto-accept edits| build["2. Agent: implement with tests, then simplify once"]
+    plan["1. YOU: plan with the agent (Plan mode)"] -->|approve plan + auto-accept edits| build["2. Agent: implement with tests"]
     build --> verify["3. Agent: verify (scripts/check.sh + run the program)"]
     verify -->|fails: fix| verify
-    verify -->|passes| review["4. Agent: code-review (behavior, correctness, rules, simplicity)"]
+    verify -->|passes| review["4. Fresh reviewer: behavior, correctness, rules, simplicity"]
     review -->|findings: fix, max 3 rounds| verify
     review -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
     pr --> ci["6. CI on macOS: format, lint, tests, evals"]

@@ -1,13 +1,12 @@
 ---
 name: ship
-description: Takes an approved plan to a merged pull request - implement, simplify, one verify-and-review loop, open the PR, watch CI. Use when the user approves a plan or asks to ship.
+description: Takes an approved plan to a merged pull request - implement, one verify-and-review loop, open the PR, watch CI. Use when the user approves a plan or asks to ship.
 ---
 
 # Ship
 
-1. **Build.** Implement the approved plan the simplest way, then run the `simplify`
-   skill once on the changed files. If the plan turns out wrong, stop and re-plan with
-   the user.
+1. **Build.** Implement the approved plan the simplest way, with tests. If the plan
+   turns out wrong, stop and re-plan with the user.
 2. **Check.** Run `verify`; if it fails, fix and run it again before reviewing. Once it
    passes, run `code-review`. If the review is clean, go on; otherwise fix what it
    found and start the next round. At most three rounds; a clean first round is the

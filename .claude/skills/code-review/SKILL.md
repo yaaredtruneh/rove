@@ -13,7 +13,8 @@ doesn't share the author's assumptions. It answers, in order:
    shown by a test or a run?
 2. **Correctness.** Wrong results, unhandled errors and edge cases, races, lost data.
 3. **Rules.** Anything under Never in `AGENTS.md` or `CLAUDE.md`.
-4. **Simplicity.** Could it be smaller, plainer or more idiomatic? Name the exact cut.
+4. **Simplicity.** Could it be smaller, plainer or more idiomatic? Go through the
+   `simplify` skill's list and name the exact cut.
 
 Each finding names a file and line and says what to change. Findings under 1–3, and any
 concrete cut under 4, are Important; the rest are Nits, at most five. Problems that
