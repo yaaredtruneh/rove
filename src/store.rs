@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY,file_id INTEGER NOT NUL
 CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, tokenize='unicode61');
 CREATE TABLE IF NOT EXISTS failures(path BLOB PRIMARY KEY,error TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS roots(path BLOB PRIMARY KEY,indexed_at INTEGER NOT NULL);")?;
+CREATE TABLE IF NOT EXISTS roots(path BLOB PRIMARY KEY,indexed_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS excludes(path BLOB PRIMARY KEY);")?;
     if let Some(schema) = get(&conn, "schema")? {
         ensure!(
             schema == SCHEMA,
@@ -92,4 +93,38 @@ pub fn decode_vector(bytes: &[u8]) -> Result<Vec<f32>> {
         .collect();
     ensure!(v.iter().all(|x| x.is_finite()), "nonfinite index vector");
     Ok(v)
+}
+
+/// Folders inside chosen roots that the user excluded. Empty for indexes made before
+/// exclusions existed.
+pub fn excludes(conn: &Connection) -> Result<Vec<PathBuf>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='excludes')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT path FROM excludes ORDER BY path")?;
+    let paths = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .map(|r| r.map(from_bytes))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(paths)
+}
+
+/// Replaces the excluded folders.
+pub fn set_excludes(dir: &Path, paths: &[PathBuf]) -> Result<()> {
+    let mut conn = open(dir)?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM excludes", [])?;
+    for path in paths {
+        tx.execute(
+            "INSERT OR IGNORE INTO excludes VALUES(?1)",
+            [path_bytes(path)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }

@@ -14,15 +14,17 @@ scripts/install.sh     # builds and installs the `rove` binary into ~/.cargo/bin
 rove                   # first run: choose folders, download the model once, index, search
 ```
 
-The first run opens a folder screen. Documents, Desktop, and Downloads are suggested
-with file counts; Space ticks or unticks a folder, Tab moves to a folder browser where
-arrows navigate, typing filters, and Enter adds any folder. Enter on the list starts
-indexing, shown full screen with progress and time left; search opens when it finishes.
+The first run opens the folder screen: a tree of your home folder with a file count on
+each folder. Space ticks a folder (everything inside is searched); unticking a folder
+inside a ticked one leaves it out, so you can search `~/Home` but not `~/Home/Rove`.
+Arrows open and close folders. Hidden files, anything a `.gitignore` ignores, app
+bundles, and `~/Library` are always skipped. Enter starts indexing, shown full screen
+with progress and time left; search opens when it finishes.
 
-Later, `rove` opens search immediately; Ctrl-S in search (or `rove setup`) reopens the folder screen to add
-folders or untick indexed ones to remove them. `rove index` re-checks the chosen folders
-(unchanged files are skipped without being read). There is no file watcher yet: run
-`rove index` to pick up edits.
+Later, `rove` opens search immediately; Ctrl-S in search (or `rove setup`) reopens the
+folder screen. `rove index` re-checks the chosen folders (unchanged files are skipped
+without being read). `rove reset` deletes the index and starts over, keeping the
+downloaded model. There is no file watcher yet: run `rove index` to pick up edits.
 
 ## Try it on demo data
 

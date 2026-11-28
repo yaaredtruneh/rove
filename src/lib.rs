@@ -10,6 +10,7 @@ pub mod setup;
 pub mod snapshot;
 pub mod store;
 pub mod tui;
+pub mod walk;
 
 /// Dot product over the common slice length. Four independent NEON accumulators
 /// avoid the serial floating-point reduction that dominated the measured exact scan.

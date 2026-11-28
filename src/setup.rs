@@ -1,22 +1,27 @@
 //! Full-screen folder setup and indexing progress.
+//!
+//! The folder screen is one tree of the home folder. A ticked folder is searched with
+//! everything inside it; unticking a folder inside a ticked one excludes it.
 
 use crate::{
     ingest::Status,
     tui::{ACCENT, DIM, MARK, elide_front, tilde},
+    walk::{self, Rules},
 };
 use anyhow::Result;
 use ratatui::{
     Frame,
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Margin, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Gauge, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
 use std::{
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -24,84 +29,178 @@ use std::{
 const SUGGESTED: &[&str] = &["Documents", "Desktop", "Downloads"];
 const REMOVE: Color = Color::Rgb(247, 118, 142);
 const SELECTED: Color = Color::Rgb(40, 44, 62);
+const COUNT_BUDGET: Duration = Duration::from_secs(3);
 
-/// What the user chose: folders to start and stop searching.
+/// The folders the user chose, and how that differs from what is indexed.
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
+    pub roots: Vec<PathBuf>,
+    pub excludes: Vec<PathBuf>,
+    /// Roots that are not indexed yet.
     pub add: Vec<PathBuf>,
+    /// Indexed roots the user no longer wants searched.
     pub remove: Vec<PathBuf>,
-    /// Files in the added folders, when every count finished.
+    /// Files to walk, when every count finished.
     pub estimate: Option<usize>,
+    /// Whether anything differs from the current index.
+    pub changed: bool,
 }
 
-#[derive(Debug)]
-struct Entry {
-    path: PathBuf,
-    indexed: bool,
-    on: bool,
-    /// (files, complete); None while counting.
-    count: Option<(usize, bool)>,
+/// Ticked roots and excluded folders. The nearest ticked or excluded ancestor (or the
+/// folder itself) decides whether a folder is searched.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Selection {
+    roots: BTreeSet<PathBuf>,
+    excludes: BTreeSet<PathBuf>,
 }
 
-#[derive(PartialEq)]
-enum Focus {
-    Folders,
-    Browse,
-}
+impl Selection {
+    fn nearest(&self, path: &Path) -> Option<bool> {
+        path.ancestors().find_map(|a| {
+            if self.roots.contains(a) {
+                Some(true)
+            } else if self.excludes.contains(a) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    }
 
-struct Browser {
-    dir: PathBuf,
-    children: Vec<PathBuf>,
-    filter: String,
-    list: ListState,
-}
-impl Browser {
-    fn open(dir: PathBuf) -> Self {
-        let mut children: Vec<PathBuf> = fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter(|e| !crate::ingest::skipped(&e.file_name()))
-            .map(|e| e.path())
-            .collect();
-        children.sort_by_key(|p| name(p).to_lowercase());
-        let mut list = ListState::default();
-        list.select((!children.is_empty()).then_some(0));
-        Self {
-            dir,
-            children,
-            filter: String::new(),
-            list,
+    fn included(&self, path: &Path) -> bool {
+        self.nearest(path) == Some(true)
+    }
+
+    /// Searched, but with something excluded inside (or the reverse).
+    fn partial(&self, path: &Path) -> bool {
+        let inside = |set: &BTreeSet<PathBuf>| set.iter().any(|p| p != path && p.starts_with(path));
+        if self.included(path) {
+            inside(&self.excludes)
+        } else {
+            inside(&self.roots)
         }
     }
-    fn visible(&self) -> Vec<&PathBuf> {
-        let filter = self.filter.to_lowercase();
-        self.children
-            .iter()
-            .filter(|p| name(p).to_lowercase().contains(&filter))
-            .collect()
+
+    /// Flips `path`; choices made inside it are superseded.
+    fn toggle(&mut self, path: &Path) {
+        if self.included(path) {
+            if !self.roots.remove(path) {
+                self.excludes.insert(path.to_owned());
+            }
+        } else if !self.excludes.remove(path) {
+            self.roots.insert(path.to_owned());
+        }
+        self.roots.retain(|p| p == path || !p.starts_with(path));
+        self.excludes.retain(|p| p == path || !p.starts_with(path));
+        self.normalize();
     }
-    fn selected(&self) -> Option<PathBuf> {
-        self.list
-            .selected()
-            .and_then(|i| self.visible().get(i).map(|p| (*p).clone()))
+
+    /// Drops choices that repeat what their parent already decides.
+    fn normalize(&mut self) {
+        let parent = |s: &Self, p: &Path| p.parent().and_then(|q| s.nearest(q));
+        for x in self.excludes.clone() {
+            if parent(self, &x) != Some(true) {
+                self.excludes.remove(&x);
+            }
+        }
+        for r in self.roots.clone() {
+            if parent(self, &r) == Some(true) {
+                self.roots.remove(&r);
+            }
+        }
     }
-    fn refilter(&mut self) {
-        let n = self.visible().len();
-        self.list.select((n > 0).then_some(0));
+}
+
+/// Lists the subfolders worth showing, sorted case-insensitively.
+fn subfolders(dir: &Path, rules: &Rules) -> Vec<PathBuf> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !walk::skipped(&e.file_name()) && !rules.excludes(&e.path()))
+        .map(|e| e.path())
+        .collect();
+    children.sort_by_key(|p| name(p).to_lowercase());
+    children
+}
+
+/// Counts files the indexer would visit, giving up after `budget`.
+/// Returns (count, complete).
+fn count_files(root: &Path, rules: &Rules, budget: Duration) -> (usize, bool) {
+    let start = Instant::now();
+    let mut count = 0;
+    for item in walk::walk(root, rules) {
+        if matches!(item, walk::Item::File(_)) {
+            count += 1;
+            if count % 256 == 0 && start.elapsed() > budget {
+                return (count, false);
+            }
+        }
+    }
+    (count, true)
+}
+
+/// Two background threads counting files for folders as they come into view.
+struct Counter {
+    queue: mpsc::Sender<PathBuf>,
+    results: mpsc::Receiver<(PathBuf, usize, bool)>,
+    requested: HashSet<PathBuf>,
+    counts: HashMap<PathBuf, (usize, bool)>,
+}
+
+impl Counter {
+    fn new(rules: Rules) -> Self {
+        let (queue, jobs) = mpsc::channel::<PathBuf>();
+        let (done, results) = mpsc::channel();
+        let jobs = Arc::new(Mutex::new(jobs));
+        for _ in 0..2 {
+            let (jobs, done, rules) = (jobs.clone(), done.clone(), rules.clone());
+            thread::spawn(move || {
+                loop {
+                    let Ok(path) = jobs
+                        .lock()
+                        .map_err(drop)
+                        .and_then(|j| j.recv().map_err(drop))
+                    else {
+                        return;
+                    };
+                    let (n, complete) = count_files(&path, &rules, COUNT_BUDGET);
+                    if done.send((path, n, complete)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Self {
+            queue,
+            results,
+            requested: HashSet::new(),
+            counts: HashMap::new(),
+        }
+    }
+    fn request(&mut self, path: &Path) {
+        if self.requested.insert(path.to_owned()) {
+            let _ = self.queue.send(path.to_owned());
+        }
+    }
+    fn receive(&mut self) {
+        while let Ok((path, n, complete)) = self.results.try_recv() {
+            self.counts.insert(path, (n, complete));
+        }
     }
 }
 
 struct App {
     home: PathBuf,
-    entries: Vec<Entry>,
+    rules: Rules,
+    indexed: Selection,
+    selection: Selection,
+    top: Vec<PathBuf>,
+    children: HashMap<PathBuf, Vec<PathBuf>>,
+    expanded: HashSet<PathBuf>,
     list: ListState,
-    browser: Browser,
-    focus: Focus,
-    first_run: bool,
-    counts: mpsc::Receiver<(PathBuf, usize, bool)>,
-    count_tx: mpsc::Sender<(PathBuf, usize, bool)>,
+    counter: Counter,
     note: Option<String>,
 }
 
@@ -112,201 +211,145 @@ enum Outcome {
 }
 
 impl App {
-    fn new(home: &Path, indexed: &[PathBuf]) -> Self {
-        let first_run = indexed.is_empty();
-        let mut entries: Vec<Entry> = indexed
-            .iter()
-            .map(|p| Entry {
-                path: p.clone(),
-                indexed: true,
-                on: true,
-                count: None,
-            })
-            .collect();
-        for name in SUGGESTED {
-            let path = home.join(name);
-            if path.is_dir() && !indexed.iter().any(|r| path.starts_with(r)) {
-                entries.push(Entry {
-                    path,
-                    indexed: false,
-                    on: first_run,
-                    count: None,
-                });
-            }
-        }
-        let (count_tx, counts) = mpsc::channel();
-        let mut list = ListState::default();
-        list.select((!entries.is_empty()).then_some(0));
-        let app = Self {
-            home: home.to_owned(),
-            entries,
-            list,
-            browser: Browser::open(home.to_owned()),
-            focus: Focus::Folders,
-            first_run,
-            counts,
-            count_tx,
-            note: None,
+    fn new(home: &Path, rules: Rules, roots: &[PathBuf], excludes: &[PathBuf]) -> Self {
+        let indexed = Selection {
+            roots: roots.iter().cloned().collect(),
+            excludes: excludes.iter().cloned().collect(),
         };
-        for e in &app.entries {
-            app.count(&e.path);
+        let mut selection = indexed.clone();
+        if roots.is_empty() {
+            selection.roots = SUGGESTED
+                .iter()
+                .map(|n| home.join(n))
+                .filter(|p| p.is_dir())
+                .collect();
         }
-        app
+        // Chosen folders outside the home folder get their own top-level rows.
+        let mut top = vec![home.to_owned()];
+        top.extend(roots.iter().filter(|r| !r.starts_with(home)).cloned());
+        let mut expanded: HashSet<PathBuf> = [home.to_owned()].into();
+        for p in selection.roots.iter().chain(&selection.excludes) {
+            expanded.extend(
+                p.ancestors()
+                    .skip(1)
+                    .filter(|a| a.starts_with(home))
+                    .map(Path::to_owned),
+            );
+        }
+        let mut list = ListState::default();
+        list.select(Some(0));
+        Self {
+            home: home.to_owned(),
+            counter: Counter::new(rules.clone()),
+            rules,
+            indexed,
+            selection,
+            top,
+            children: HashMap::new(),
+            expanded,
+            list,
+            note: None,
+        }
     }
 
-    fn count(&self, path: &Path) {
-        let tx = self.count_tx.clone();
-        let path = path.to_owned();
-        thread::spawn(move || {
-            let (n, complete) = count_files(&path, Duration::from_secs(2));
-            let _ = tx.send((path, n, complete));
-        });
+    fn children(&mut self, dir: &Path) -> &[PathBuf] {
+        let rules = &self.rules;
+        self.children
+            .entry(dir.to_owned())
+            .or_insert_with(|| subfolders(dir, rules))
     }
 
-    fn add(&mut self, path: PathBuf) {
-        if let Some(i) = self.entries.iter().position(|e| e.path == path) {
-            self.entries[i].on = true;
-            self.list.select(Some(i));
-        } else if let Some(parent) = self
-            .entries
-            .iter()
-            .find(|e| e.on && path.starts_with(&e.path))
-        {
-            self.note = Some(format!(
-                "{} is already inside {}",
-                name(&path),
-                tilde(&parent.path, Some(&self.home))
-            ));
-            return;
-        } else {
-            self.count(&path);
-            self.entries.push(Entry {
-                path,
-                indexed: false,
-                on: true,
-                count: None,
-            });
-            self.list.select(Some(self.entries.len() - 1));
+    /// Visible rows as (folder, depth), depth-first.
+    fn rows(&mut self) -> Vec<(PathBuf, usize)> {
+        let mut rows = Vec::new();
+        let mut stack: Vec<(PathBuf, usize)> =
+            self.top.iter().rev().map(|p| (p.clone(), 0)).collect();
+        while let Some((path, depth)) = stack.pop() {
+            if self.expanded.contains(&path) {
+                let children = self.children(&path).to_vec();
+                stack.extend(children.into_iter().rev().map(|c| (c, depth + 1)));
+            }
+            rows.push((path, depth));
         }
-        self.focus = Focus::Folders;
+        rows
     }
 
     fn plan(&self) -> Plan {
-        let new = || self.entries.iter().filter(|e| e.on && !e.indexed);
+        let roots: Vec<PathBuf> = self.selection.roots.iter().cloned().collect();
+        let add: Vec<PathBuf> = roots
+            .iter()
+            .filter(|r| !self.indexed.roots.contains(*r))
+            .cloned()
+            .collect();
+        let complete = |p: &PathBuf| self.counter.counts.get(p).filter(|c| c.1).map(|c| c.0);
+        let excluded: Option<usize> = self.selection.excludes.iter().map(complete).sum();
+        let estimate = roots
+            .iter()
+            .map(complete)
+            .sum::<Option<usize>>()
+            .zip(excluded)
+            .map(|(n, x)| n.saturating_sub(x));
         Plan {
-            add: new().map(|e| e.path.clone()).collect(),
             remove: self
-                .entries
+                .indexed
+                .roots
                 .iter()
-                .filter(|e| !e.on && e.indexed)
-                .map(|e| e.path.clone())
+                .filter(|r| !self.selection.roots.contains(*r))
+                .cloned()
                 .collect(),
-            estimate: new().map(|e| e.count.filter(|c| c.1).map(|c| c.0)).sum(),
+            excludes: self.selection.excludes.iter().cloned().collect(),
+            changed: self.selection != self.indexed,
+            roots,
+            add,
+            estimate,
         }
     }
 
     fn key(&mut self, key: KeyEvent) -> Outcome {
         self.note = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
+        if (ctrl && key.code == KeyCode::Char('c')) || key.code == KeyCode::Esc {
             return Outcome::Cancel;
         }
+        let rows = self.rows();
+        let Some(i) = self.list.selected() else {
+            return Outcome::Continue;
+        };
+        let (path, depth) = rows[i].clone();
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    Focus::Folders => Focus::Browse,
-                    Focus::Browse => Focus::Folders,
-                };
-                return Outcome::Continue;
+            KeyCode::Up => self.list.select(Some(i.saturating_sub(1))),
+            KeyCode::Down => self.list.select(Some((i + 1).min(rows.len() - 1))),
+            KeyCode::PageUp => self.list.select(Some(i.saturating_sub(15))),
+            KeyCode::PageDown => self.list.select(Some((i + 15).min(rows.len() - 1))),
+            KeyCode::Right => {
+                if self.expanded.contains(&path) {
+                    if rows.get(i + 1).is_some_and(|r| r.1 > depth) {
+                        self.list.select(Some(i + 1));
+                    }
+                } else if self.children(&path).is_empty() {
+                    self.note = Some(format!("{} has no subfolders", name(&path)));
+                } else {
+                    self.expanded.insert(path);
+                }
             }
-            KeyCode::Esc if self.focus == Focus::Browse && !self.browser.filter.is_empty() => {
-                self.browser.filter.clear();
-                self.browser.refilter();
-                return Outcome::Continue;
+            KeyCode::Left => {
+                if self.expanded.remove(&path) {
+                } else if let Some(parent) = rows[..i].iter().rposition(|r| r.1 < depth) {
+                    self.list.select(Some(parent));
+                }
             }
-            KeyCode::Esc => return Outcome::Cancel,
+            KeyCode::Char(' ') => self.selection.toggle(&path),
+            KeyCode::Enter => {
+                if self.selection.roots.is_empty() {
+                    self.note = Some("Tick at least one folder to search.".into());
+                } else {
+                    return Outcome::Done;
+                }
+            }
             _ => {}
-        }
-        match self.focus {
-            Focus::Folders => match key.code {
-                KeyCode::Up => self.list.select_previous(),
-                KeyCode::Down => self.list.select_next(),
-                KeyCode::Char(' ') => {
-                    if let Some(e) = self.list.selected().and_then(|i| self.entries.get_mut(i)) {
-                        e.on ^= true;
-                    }
-                }
-                KeyCode::Right | KeyCode::Char('a') => self.focus = Focus::Browse,
-                KeyCode::Enter => {
-                    if self.entries.iter().any(|e| e.on) {
-                        return Outcome::Done;
-                    }
-                    self.note = Some("Choose at least one folder to search.".into());
-                }
-                _ => {}
-            },
-            Focus::Browse => match key.code {
-                KeyCode::Up => self.browser.list.select_previous(),
-                KeyCode::Down => self.browser.list.select_next(),
-                KeyCode::Right => {
-                    if let Some(dir) = self.browser.selected() {
-                        self.browser = Browser::open(dir);
-                    }
-                }
-                KeyCode::Left => self.up(),
-                KeyCode::Backspace if self.browser.filter.is_empty() => self.up(),
-                KeyCode::Backspace => {
-                    self.browser.filter.pop();
-                    self.browser.refilter();
-                }
-                KeyCode::Enter => {
-                    if let Some(dir) = self.browser.selected() {
-                        self.add(dir);
-                    }
-                }
-                KeyCode::Char('.') if self.browser.filter.is_empty() => {
-                    let dir = self.browser.dir.clone();
-                    self.add(dir);
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    self.browser.filter.push(c);
-                    self.browser.refilter();
-                }
-                _ => {}
-            },
         }
         Outcome::Continue
     }
-
-    fn up(&mut self) {
-        if let Some(parent) = self.browser.dir.parent() {
-            let from = self.browser.dir.clone();
-            self.browser = Browser::open(parent.to_owned());
-            if let Some(i) = self.browser.visible().iter().position(|p| **p == from) {
-                self.browser.list.select(Some(i));
-            }
-        }
-    }
-}
-
-/// Counts regular files the indexer would visit, giving up after `budget` so a huge
-/// folder cannot stall setup. Returns (count, complete).
-fn count_files(root: &Path, budget: Duration) -> (usize, bool) {
-    let start = Instant::now();
-    let mut count = 0;
-    for entry in walkdir::WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !crate::ingest::skipped(e.file_name()))
-        .flatten()
-    {
-        if entry.file_type().is_file() {
-            count += 1;
-            if count % 256 == 0 && start.elapsed() > budget {
-                return (count, false);
-            }
-        }
-    }
-    (count, true)
 }
 
 fn name(path: &Path) -> String {
@@ -338,6 +381,14 @@ fn clock(d: Duration) -> String {
     }
 }
 
+fn count_label(count: Option<&(usize, bool)>) -> String {
+    match count {
+        None => "…".to_owned(),
+        Some((n, true)) => format!("{} files", thousands(*n)),
+        Some((n, false)) => format!("{}+ files", thousands(*n)),
+    }
+}
+
 fn header(f: &mut Frame, area: Rect, title: &str, text: Vec<Line>) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -353,58 +404,64 @@ fn header(f: &mut Frame, area: Rect, title: &str, text: Vec<Line>) {
     );
 }
 
-fn panel(title: &str, focused: bool) -> Block<'_> {
-    let color = if focused { ACCENT } else { DIM };
+fn panel(title: &str) -> Block<'_> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(color))
+        .border_style(Style::new().fg(ACCENT))
         .title(Span::styled(
             format!(" {title} "),
-            Style::new().fg(color).bold(),
+            Style::new().fg(ACCENT).bold(),
         ))
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
     let [top, body, summary, footer] = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(5),
         Constraint::Min(6),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(f.area());
-    let intro = if app.first_run {
-        "Choose the folders Rove should search. It finds files by name, by the words inside, or by what they mean."
-    } else {
-        "Add or remove folders. Unticked indexed folders are removed from search."
-    };
     header(
         f,
         top,
         "Folders",
         vec![
-            Line::from(intro),
-            Line::from("Everything stays on this Mac.".fg(DIM)),
+            Line::from(
+                "Tick the folders Rove should search. Untick a folder inside a ticked one to leave it out.",
+            ),
+            Line::from(
+                "Always skipped: hidden and .gitignore'd files, app bundles, ~/Library. Nothing leaves this Mac."
+                    .fg(DIM),
+            ),
         ],
     );
-    let [left, right] =
-        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
-    draw_folders(f, app, left);
-    draw_browser(f, app, right);
+    draw_tree(f, app, body);
 
     let plan = app.plan();
-    let files: usize = app
-        .entries
+    let counts = &app.counter.counts;
+    let total: usize = plan
+        .roots
         .iter()
-        .filter(|e| e.on)
-        .filter_map(|e| e.count.map(|c| c.0))
+        .filter_map(|r| counts.get(r))
+        .map(|c| c.0)
+        .sum();
+    let excluded: usize = plan
+        .excludes
+        .iter()
+        .filter_map(|x| counts.get(x))
+        .map(|c| c.0)
         .sum();
     let mut parts = vec![Span::raw(format!(
-        " {} folders · {} files",
-        app.entries.iter().filter(|e| e.on).count(),
-        thousands(files)
+        " {} folders · about {} files",
+        plan.roots.len(),
+        thousands(total.saturating_sub(excluded))
     ))];
+    if !plan.excludes.is_empty() {
+        parts.push(format!(" · {} left out", plan.excludes.len()).fg(DIM));
+    }
     if !plan.add.is_empty() {
-        parts.push(format!(" · {} to index", plan.add.len()).fg(ACCENT));
+        parts.push(format!(" · {} new", plan.add.len()).fg(ACCENT));
     }
     if !plan.remove.is_empty() {
         parts.push(format!(" · {} to remove", plan.remove.len()).fg(REMOVE));
@@ -413,117 +470,100 @@ fn draw(f: &mut Frame, app: &mut App) {
         parts = vec![format!(" {note}").fg(MARK)];
     }
     f.render_widget(Paragraph::new(Line::from(parts)), summary);
-    let keys = match app.focus {
-        Focus::Folders => {
-            " ↑↓ move   space tick/untick   ⇥ browse to add a folder   ⏎ start   esc cancel"
-        }
-        Focus::Browse => {
-            " ↑↓ move   → open   ← back   type to filter   ⏎ add highlighted   . add this folder   ⇥ list"
-        }
-    };
-    f.render_widget(Paragraph::new(keys).fg(DIM), footer);
+    f.render_widget(
+        Paragraph::new(
+            " ↑↓ move   → open   ← close   space tick/untick   ⏎ start indexing   esc cancel",
+        )
+        .fg(DIM),
+        footer,
+    );
 }
 
-fn draw_folders(f: &mut Frame, app: &mut App, area: Rect) {
-    let focused = app.focus == Focus::Folders;
-    let width = usize::from(area.width.saturating_sub(32)).max(10);
-    let items: Vec<ListItem> = app
-        .entries
+fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
+    let rows = app.rows();
+    let inner_width = usize::from(area.width.saturating_sub(3));
+    let offset = app.list.offset();
+    let visible = usize::from(area.height.saturating_sub(2));
+    for (path, _) in rows.iter().skip(offset).take(visible + 1) {
+        app.counter.request(path);
+    }
+    app.counter.receive();
+    let items: Vec<ListItem> = rows
         .iter()
-        .map(|e| {
-            let (mark, mark_style) = if e.on {
+        .map(|(path, depth)| {
+            let s = &app.selection;
+            let (mark, mark_style) = if s.partial(path) {
+                ("–", Style::new().fg(ACCENT))
+            } else if s.included(path) {
                 ("✓", Style::new().fg(ACCENT).bold())
             } else {
                 (" ", Style::new())
             };
-            let path = elide_front(&tilde(&e.path, Some(&app.home)), width);
-            let count = match e.count {
-                None => "counting…".to_owned(),
-                Some((n, true)) => format!("{} files", thousands(n)),
-                Some((n, false)) => format!("{}+ files", thousands(n)),
+            let arrow = if app.expanded.contains(path) {
+                "▾ "
+            } else if app.children.get(path).is_some_and(Vec::is_empty) {
+                "  "
+            } else {
+                "▸ "
             };
-            let state = match (e.indexed, e.on) {
-                (true, true) => "indexed".fg(DIM),
-                (true, false) => "remove".fg(REMOVE).bold(),
-                (false, true) => "new".fg(ACCENT).bold(),
-                (false, false) => "".into(),
+            let label = if *depth == 0 {
+                tilde(path, Some(&app.home))
+            } else {
+                name(path)
             };
-            let path_style = if e.on {
+            let state = match (
+                s.roots.contains(path),
+                s.excludes.contains(path),
+                app.indexed.roots.contains(path),
+                s.included(path),
+            ) {
+                (true, _, true, _) => "indexed".fg(DIM),
+                (true, _, false, _) => "new".fg(ACCENT).bold(),
+                (_, true, _, _) => "left out".fg(MARK),
+                (false, _, true, false) => "remove".fg(REMOVE).bold(),
+                _ => "".into(),
+            };
+            let count = count_label(app.counter.counts.get(path));
+            let indent = "  ".repeat(*depth);
+            let fixed = indent.chars().count() + 2 + 4 + 14 + 2 + 10;
+            let width = inner_width.saturating_sub(fixed).max(8);
+            let label = elide_front(&label, width);
+            let name_style = if s.included(path) {
                 Style::new().bold()
             } else {
                 Style::new().fg(DIM)
             };
             ListItem::new(Line::from(vec![
-                Span::raw(" ["),
+                Span::raw(indent),
+                arrow.fg(DIM),
+                Span::raw("["),
                 Span::styled(mark, mark_style),
                 Span::raw("] "),
-                Span::styled(format!("{path:<width$}"), path_style),
-                format!(" {count:>13} ").fg(DIM),
+                Span::styled(format!("{label:<width$}"), name_style),
+                format!("{count:>14}").fg(DIM),
+                Span::raw("  "),
                 state,
             ]))
         })
         .collect();
     let list = List::new(items)
-        .block(panel("Folders to search", focused))
-        .highlight_style(Style::new().bg(if focused { SELECTED } else { Color::Reset }))
+        .block(panel("Your folders"))
+        .highlight_style(Style::new().bg(SELECTED))
         .highlight_symbol("▌");
     f.render_stateful_widget(list, area, &mut app.list);
 }
 
-fn draw_browser(f: &mut Frame, app: &mut App, area: Rect) {
-    let focused = app.focus == Focus::Browse;
-    let dir = tilde(&app.browser.dir, Some(&app.home));
-    let title = elide_front(&dir, usize::from(area.width.saturating_sub(6)));
-    let mut block = panel(&title, focused);
-    if !app.browser.filter.is_empty() {
-        block = block.title_bottom(Line::from(
-            format!(" filter: {} ", app.browser.filter).fg(MARK),
-        ));
-    }
-    let chosen: Vec<&Path> = app
-        .entries
-        .iter()
-        .filter(|e| e.on)
-        .map(|e| e.path.as_path())
-        .collect();
-    let items: Vec<ListItem> = app
-        .browser
-        .visible()
-        .into_iter()
-        .map(|p| {
-            let line = if chosen.iter().any(|c| p.starts_with(c)) {
-                Line::from(vec![" ▸ ".fg(DIM), name(p).fg(ACCENT), " ✓".fg(ACCENT)])
-            } else {
-                Line::from(vec![" ▸ ".fg(DIM), Span::raw(name(p))])
-            };
-            ListItem::new(line)
-        })
-        .collect();
-    let empty = items.is_empty();
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(Style::new().bg(if focused { SELECTED } else { Color::Reset }))
-        .highlight_symbol("▌");
-    f.render_stateful_widget(list, area, &mut app.browser.list);
-    if empty {
-        f.render_widget(
-            Paragraph::new("No folders here".fg(DIM)),
-            area.inner(Margin::new(2, 1)),
-        );
-    }
-}
-
 /// Shows the folder screen. Returns None if the user cancels.
-pub fn choose(home: &Path, indexed: &[PathBuf]) -> Result<Option<Plan>> {
-    let mut app = App::new(home, indexed);
+pub fn choose(
+    home: &Path,
+    rules: Rules,
+    roots: &[PathBuf],
+    excludes: &[PathBuf],
+) -> Result<Option<Plan>> {
+    let mut app = App::new(home, rules, roots, excludes);
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<Option<Plan>> {
         loop {
-            while let Ok((path, n, complete)) = app.counts.try_recv() {
-                if let Some(e) = app.entries.iter_mut().find(|e| e.path == path) {
-                    e.count = Some((n, complete));
-                }
-            }
             terminal.draw(|f| draw(f, &mut app))?;
             if !event::poll(Duration::from_millis(50))? {
                 continue;
@@ -607,7 +647,7 @@ fn draw_indexing(
             Line::from("Search opens as soon as this finishes.".fg(DIM)),
         ],
     );
-    let block = panel("Progress", true).padding(Padding::new(1, 1, 1, 0));
+    let block = panel("Progress").padding(Padding::new(1, 1, 1, 0));
     let inner = block.inner(body);
     f.render_widget(block, body);
     let [gauge, counts, timing, current] = Layout::vertical([
@@ -678,46 +718,112 @@ mod tests {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    #[test]
-    fn plan_adds_ticked_new_folders_and_removes_unticked_indexed_ones() {
-        let home = tempfile::tempdir().unwrap();
-        for d in ["Documents", "Desktop", "Code/rove", "Old"] {
-            fs::create_dir_all(home.path().join(d)).unwrap();
-        }
-        let old = home.path().join("Old");
-        let mut app = App::new(home.path(), std::slice::from_ref(&old));
-        assert!(!app.first_run);
-        // Suggestions start unticked once something is indexed.
-        assert_eq!(app.plan().add, Vec::<PathBuf>::new());
+    fn select(app: &mut App, path: &Path) {
+        let i = app.rows().iter().position(|r| r.0 == path).unwrap();
+        app.list.select(Some(i));
+    }
 
-        press(&mut app, KeyCode::Char(' ')); // untick Old
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Char(' ')); // tick Documents
-        press(&mut app, KeyCode::Tab);
-        for c in "cod".chars() {
-            press(&mut app, KeyCode::Char(c));
-        }
-        press(&mut app, KeyCode::Right); // open Code
-        press(&mut app, KeyCode::Enter); // add Code/rove
-        assert!(matches!(press(&mut app, KeyCode::Enter), Outcome::Done));
+    fn selected(app: &mut App) -> PathBuf {
+        let i = app.list.selected().unwrap();
+        app.rows().swap_remove(i).0
+    }
 
-        let plan = app.plan();
-        assert_eq!(
-            plan.add,
-            [home.path().join("Documents"), home.path().join("Code/rove")]
-        );
-        assert_eq!(plan.remove, [old]);
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
     }
 
     #[test]
-    fn first_run_ticks_suggestions_and_requires_a_folder() {
+    fn unticking_inside_a_ticked_folder_excludes_it_and_ticking_again_restores_it() {
+        let mut s = Selection::default();
+        s.toggle(&p("/h/Home"));
+        s.toggle(&p("/h/Home/Rove"));
+        assert!(s.included(&p("/h/Home/Notes/a")));
+        assert!(!s.included(&p("/h/Home/Rove/src")));
+        assert!(s.partial(&p("/h/Home")));
+        assert_eq!(s.excludes, [p("/h/Home/Rove")].into());
+
+        s.toggle(&p("/h/Home/Rove"));
+        assert!(s.included(&p("/h/Home/Rove/src")));
+        assert!(s.excludes.is_empty());
+    }
+
+    #[test]
+    fn ticking_a_parent_supersedes_choices_inside_it() {
+        let mut s = Selection::default();
+        s.toggle(&p("/h/Home/A"));
+        s.toggle(&p("/h/Home/B"));
+        s.toggle(&p("/h/Home"));
+        assert_eq!(s.roots, [p("/h/Home")].into());
+        // Unticking the root drops its exclusions with it.
+        s.toggle(&p("/h/Home/A"));
+        s.toggle(&p("/h/Home"));
+        assert_eq!(s, Selection::default());
+    }
+
+    #[test]
+    fn a_folder_inside_an_excluded_one_can_be_ticked() {
+        let mut s = Selection::default();
+        s.toggle(&p("/h/Home"));
+        s.toggle(&p("/h/Home/Rove"));
+        s.toggle(&p("/h/Home/Rove/docs"));
+        assert!(s.included(&p("/h/Home/Rove/docs/x")));
+        assert!(!s.included(&p("/h/Home/Rove/src")));
+    }
+
+    #[test]
+    fn plan_reflects_the_tree() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for d in ["Documents", "Home/Rove/src", "Home/Notes", "Old"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let old = home.join("Old");
+        let mut app = App::new(&home, Rules::default(), std::slice::from_ref(&old), &[]);
+        assert!(!app.plan().changed);
+
+        select(&mut app, &old);
+        press(&mut app, KeyCode::Char(' '));
+        select(&mut app, &home.join("Home"));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Right);
+        select(&mut app, &home.join("Home/Rove"));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(press(&mut app, KeyCode::Enter), Outcome::Done));
+
+        let plan = app.plan();
+        assert!(plan.changed);
+        assert_eq!(plan.roots, [home.join("Home")]);
+        assert_eq!(plan.add, [home.join("Home")]);
+        assert_eq!(plan.remove, [old]);
+        assert_eq!(plan.excludes, [home.join("Home/Rove")]);
+    }
+
+    #[test]
+    fn first_run_ticks_the_usual_folders_and_requires_one() {
         let home = tempfile::tempdir().unwrap();
         fs::create_dir_all(home.path().join("Documents")).unwrap();
-        let mut app = App::new(home.path(), &[]);
+        let mut app = App::new(home.path(), Rules::default(), &[], &[]);
         assert_eq!(app.plan().add, [home.path().join("Documents")]);
+        select(&mut app, &home.path().join("Documents"));
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(press(&mut app, KeyCode::Enter), Outcome::Continue));
         assert!(app.note.is_some());
+    }
+
+    #[test]
+    fn arrows_open_and_close_folders() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("A/B")).unwrap();
+        let mut app = App::new(home.path(), Rules::default(), &[], &[]);
+        select(&mut app, &home.path().join("A"));
+        press(&mut app, KeyCode::Right);
+        assert!(app.rows().iter().any(|r| r.0 == home.path().join("A/B")));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(selected(&mut app), home.path().join("A/B"));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(selected(&mut app), home.path().join("A"));
+        press(&mut app, KeyCode::Left);
+        assert!(!app.rows().iter().any(|r| r.0 == home.path().join("A/B")));
     }
 
     #[test]

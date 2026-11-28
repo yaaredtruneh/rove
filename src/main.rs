@@ -49,8 +49,14 @@ enum Cmd {
     Index {
         paths: Vec<PathBuf>,
     },
-    /// Choose more folders to index
+    /// Choose which folders to search
     Setup,
+    /// Delete the index and start over (keeps the downloaded model)
+    Reset {
+        /// Do not ask for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run the search daemon in the foreground (normally started automatically)
     Daemon,
     /// Stop the background daemon
@@ -122,10 +128,20 @@ fn search_screen(dir: &std::path::Path, threads: usize, limit: usize) -> Result<
 /// Folder screen, then removal and indexing. Returns true if there is something to search.
 fn setup(dir: &std::path::Path, threads: usize) -> Result<bool> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?);
-    let indexed = saved_roots(dir)?;
-    let Some(plan) = rove::setup::choose(&home, &indexed)? else {
-        return Ok(!indexed.is_empty());
+    let roots = saved_roots(dir)?;
+    let excludes = if dir.join("index.sqlite3").exists() {
+        store::excludes(&store::read(dir)?)?
+    } else {
+        Vec::new()
     };
+    let rules = rove::walk::Rules::new(&dir.canonicalize()?, Vec::new());
+    let Some(plan) = rove::setup::choose(&home, rules, &roots, &excludes)? else {
+        return Ok(!roots.is_empty());
+    };
+    if !plan.changed {
+        return Ok(!roots.is_empty());
+    }
+    store::set_excludes(dir, &plan.excludes)?;
     if !plan.remove.is_empty() {
         let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
         let identity = model::Lazy::new(&dir.join("model"), threads)?.identity;
@@ -136,8 +152,8 @@ fn setup(dir: &std::path::Path, threads: usize) -> Result<bool> {
             rove::setup::thousands(n)
         );
     }
-    if !plan.add.is_empty() {
-        let report = index(dir, &plan.add, threads, Some((&home, plan.estimate)))?;
+    if !plan.add.is_empty() || plan.excludes != excludes {
+        let report = index(dir, &plan.roots, threads, Some((&home, plan.estimate)))?;
         eprintln!(
             "Indexed {} files in {:.1} s.{}",
             rove::setup::thousands(report.files_seen),
@@ -146,13 +162,55 @@ fn setup(dir: &std::path::Path, threads: usize) -> Result<bool> {
                 String::new()
             } else {
                 format!(
-                    " {} could not be read (for example scanned PDFs) and are found by name only; details: rove status",
+                    " {} could not be read (for example scanned PDFs or locked folders) and are found by name only; details: rove status",
                     report.failures.len()
                 )
             }
         );
     }
-    Ok(!saved_roots(dir)?.is_empty())
+    Ok(!plan.roots.is_empty())
+}
+
+/// Deletes the index and its derived files; the model stays.
+fn reset(dir: &std::path::Path, yes: bool) -> Result<()> {
+    if !dir.join("index.sqlite3").exists() {
+        eprintln!("Nothing to reset: no index in {}.", dir.display());
+        return Ok(());
+    }
+    if !yes {
+        ensure!(
+            io::IsTerminal::is_terminal(&io::stdin()),
+            "refusing to delete the index without confirmation; pass --yes"
+        );
+        eprint!(
+            "Delete the index in {} and start over? The downloaded model is kept. [y/N] ",
+            dir.display()
+        );
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            eprintln!("Kept the index.");
+            return Ok(());
+        }
+    }
+    daemon::stop(dir)?;
+    let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
+    for file in [
+        "index.sqlite3",
+        "index.sqlite3-wal",
+        "index.sqlite3-shm",
+        "snapshot.bin",
+    ] {
+        match fs::remove_file(dir.join(file)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    if dir.join("text").exists() {
+        fs::remove_dir_all(dir.join("text"))?;
+    }
+    eprintln!("Index deleted. Run `rove` to choose folders.");
+    Ok(())
 }
 
 /// Indexes `paths`. With `screen`, shows full-screen progress (home, estimated files);
@@ -264,6 +322,7 @@ fn run() -> Result<()> {
                 search_screen(&dir, threads, cli.limit.into())?;
             }
         }
+        Some(Cmd::Reset { yes }) => reset(&dir, yes)?,
         Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
         Some(Cmd::Stop) => {
             if daemon::stop(&dir)? {

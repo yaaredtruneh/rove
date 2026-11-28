@@ -13,7 +13,6 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use walkdir::WalkDir;
 
 pub const MAX_INPUT: u64 = 20 * 1024 * 1024;
 pub const MAX_TEXT: usize = 8 * 1024 * 1024;
@@ -36,12 +35,6 @@ pub fn extension(path: &Path) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
-/// Hidden entries and build/dependency folders are never indexed.
-pub fn skipped(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy();
-    matches!(name.as_ref(), ".git" | "node_modules" | "target") || name.starts_with('.')
-}
-
 pub fn supported(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
@@ -357,6 +350,15 @@ struct Batch {
 struct Walked<'a> {
     old: Vec<PathBuf>,
     seen: &'a HashSet<PathBuf>,
+    /// Folders that could not be read; their indexed files are kept.
+    unreadable: &'a [PathBuf],
+}
+impl Walked<'_> {
+    fn gone(&self, roots: &[PathBuf], path: &Path) -> bool {
+        roots.iter().any(|r| path.starts_with(r))
+            && !self.seen.contains(path)
+            && !self.unreadable.iter().any(|u| path.starts_with(u))
+    }
 }
 
 pub fn index(
@@ -412,22 +414,20 @@ pub fn index(
             old.push(store::from_bytes(row.get(0)?));
         }
     }
+    let rules = crate::walk::Rules::new(&data, store::excludes(&conn)?);
+    let mut unreadable = Vec::new();
     for root in &roots {
-        let walker = WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| !e.path().starts_with(&data) && !skipped(e.file_name()));
-        for entry in walker {
-            let entry = entry.with_context(|| {
-                format!(
-                    "root traversal failed; no changes published for {}",
-                    root.display()
-                )
-            })?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path().to_owned();
+        for item in crate::walk::walk(root, &rules) {
+            let path = match item {
+                crate::walk::Item::File(path) => path,
+                crate::walk::Item::Unreadable(path, error) => {
+                    report
+                        .failures
+                        .push(format!("{}: cannot read folder: {error}", path.display()));
+                    unreadable.push(path);
+                    continue;
+                }
+            };
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -574,7 +574,11 @@ pub fn index(
         &mut expected_generation,
         &roots,
         batch,
-        Some(Walked { old, seen: &seen }),
+        Some(Walked {
+            old,
+            seen: &seen,
+            unreadable: &unreadable,
+        }),
         &mut report,
     )?;
     drop(conn);
@@ -647,23 +651,20 @@ fn publish(
         tx.execute("INSERT INTO failures VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET error=excluded.error",params![store::path_bytes(&path),error])?;
     }
     if let Some(walked) = walked {
-        for path in walked.old {
-            if roots.iter().any(|r| path.starts_with(r)) && !walked.seen.contains(&path) {
+        for path in &walked.old {
+            if walked.gone(roots, path) {
                 let id: Option<i64> = tx
                     .query_row(
                         "SELECT id FROM files WHERE path=?1",
-                        [store::path_bytes(&path)],
+                        [store::path_bytes(path)],
                         |r| r.get(0),
                     )
                     .optional()?;
                 removed.extend(id);
-                tx.execute(
-                    "DELETE FROM files WHERE path=?1",
-                    [store::path_bytes(&path)],
-                )?;
+                tx.execute("DELETE FROM files WHERE path=?1", [store::path_bytes(path)])?;
                 tx.execute(
                     "DELETE FROM failures WHERE path=?1",
-                    [store::path_bytes(&path)],
+                    [store::path_bytes(path)],
                 )?;
                 report.removed += 1;
             }
@@ -676,7 +677,7 @@ fn publish(
         };
         for bytes in failures {
             let path = store::from_bytes(bytes.clone());
-            if roots.iter().any(|r| path.starts_with(r)) && !walked.seen.contains(&path) {
+            if walked.gone(roots, &path) {
                 tx.execute("DELETE FROM failures WHERE path=?1", [bytes])?;
             }
         }
