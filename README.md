@@ -307,3 +307,10 @@ The generated `rove bench` experiment above is separate from the real-corpus sui
 See [benchmarks/README.md](benchmarks/README.md) for datasets, alternatives, and metrics.
 Use `./benchmarks/run.sh list` and `./benchmarks/run.sh status`; index creation is an
 explicit `prepare-indexes` step. `run --all` never creates missing indexes.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. Unless you explicitly state otherwise, any
+contribution you submit for inclusion in Rove is dual licensed as above, without any
+additional terms or conditions.

@@ -9,7 +9,7 @@
 # installed one. Nothing is downloaded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source "$HOME/.cargo/env" 2>/dev/null || true
+if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 
 level=standard

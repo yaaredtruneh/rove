@@ -1,4 +1,4 @@
-# cargo deny check: known vulnerabilities, licenses compatible with MIT distribution,
+# cargo deny check: known vulnerabilities, licenses compatible with MIT OR Apache-2.0,
 # and dependencies only from crates.io.
 
 [graph]

@@ -36,7 +36,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,7 +52,7 @@ jobs:
       # manifest on load, so a cache keyed on that file can never serve a wrong model.
       - name: Cache the embedding model
         id: model
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/rove-model
           key: rove-model-${{ hashFiles('src/model.rs') }}
@@ -83,7 +83,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -91,7 +91,7 @@ jobs:
 
       - name: Cache the embedding model
         id: model
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/rove-model
           key: rove-model-${{ hashFiles('src/model.rs') }}
@@ -111,7 +111,7 @@ jobs:
           python3 scripts/stress.py --files "${{ inputs.files || '200000' }}" \
             --model ~/rove-model > stress.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: stress-${{ github.run_number }}
           path: stress.json
