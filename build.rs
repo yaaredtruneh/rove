@@ -1,3 +1,5 @@
+//! Links clang's runtime on macOS, which the bundled ONNX Runtime needs.
+
 fn main() {
     // The static ONNX Runtime CoreML objects use compiler-rt availability helpers.
     // Rust's linker invocation does not automatically include clang's runtime.

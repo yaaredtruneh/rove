@@ -19,26 +19,38 @@
 //!   Unix socket, reloading when the generation changes.
 //! - [`search`] runs a query against three branches ([`names`] for filenames,
 //!   [`fulltext`] for words, [`vector`] arithmetic over the snapshot for meaning) and
-//!   fuses their rankings.
-//! - [`tui`] is interactive search; [`setup`] is the folder screen and indexing
-//!   progress; [`commands`] implements each `rove` command.
+//!   fuses their rankings. [`excerpt`] picks the passage shown for each result.
+//!
+//! Screens: [`tui`] is interactive search, [`setup`] the folder screen, [`progress`] the
+//! indexing view; [`ui`] holds what they share. [`commands`] implements each `rove`
+//! command on top of all this.
 //!
 //! [`bench`] and [`eval`] measure speed and quality during development.
+
+use std::time::Instant;
+
+/// Milliseconds since `t`, as reported in timings.
+pub fn elapsed_ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.
+}
 
 pub mod bench;
 pub mod chunk;
 pub mod commands;
 pub mod daemon;
 pub mod eval;
+pub mod excerpt;
 pub mod extract;
 pub mod fulltext;
 pub mod ingest;
 pub mod model;
 pub mod names;
+pub mod progress;
 pub mod search;
 pub mod setup;
 pub mod snapshot;
 pub mod store;
 pub mod tui;
+pub mod ui;
 pub mod vector;
 pub mod walk;

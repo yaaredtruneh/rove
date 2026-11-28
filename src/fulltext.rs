@@ -116,7 +116,7 @@ impl FullText {
             match self.index.writer(WRITER_MEMORY) {
                 Ok(w) => return Ok(Some(w)),
                 Err(tantivy::TantivyError::LockFailure(..)) if start.elapsed() < wait => {
-                    std::thread::sleep(Duration::from_millis(100))
+                    std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(tantivy::TantivyError::LockFailure(..)) => return Ok(None),
                 Err(e) => return Err(e.into()),

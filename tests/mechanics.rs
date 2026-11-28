@@ -1,3 +1,6 @@
+//! Indexing and search mechanics without the real model: extraction, chunking,
+//! fusion, snapshots, and incremental index updates.
+
 use rove::{
     extract::Extracted,
     fulltext::FullText,
@@ -164,7 +167,10 @@ fn invalid_requests_rejected_at_boundary() {
 #[test]
 fn paragraph_chunks_preserve_unicode_offsets_and_cover_every_token() {
     let t = tokenizer();
-    let text = (0..1000).map(|i| format!("café{i} ")).collect::<String>();
+    let text = (0..1000)
+        .map(|i| format!("café{i} "))
+        .collect::<Vec<_>>()
+        .concat();
     let e = Extracted {
         text: text.clone(),
         pages: vec![0, text.len() / 2],
@@ -185,7 +191,12 @@ fn paragraph_chunks_preserve_unicode_offsets_and_cover_every_token() {
 #[test]
 fn headings_split_unrelated_short_sections() {
     let t = tokenizer();
-    let e=Extracted{text:"# Education\nPrinceton University computer science\n\n# Experience\nMeta software engineer".into(),pages:vec![]};
+    let e = Extracted {
+        text: "# Education\nPrinceton University computer science\n\n\
+               # Experience\nMeta software engineer"
+            .into(),
+        pages: vec![],
+    };
     let chunks = rove::chunk::chunk(&t, &e, "CV").unwrap();
     assert_eq!(chunks.len(), 2);
     assert!(!e.text[chunks[0].start..chunks[0].end].contains("Meta"));
@@ -193,7 +204,12 @@ fn headings_split_unrelated_short_sections() {
 }
 #[test]
 fn docx_entities_paragraphs_and_tables_preserve_text() {
-    let xml = r#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Research &amp; development &#233;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Princeton</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+    let xml = concat!(
+        r#"<w:document xmlns:w="x"><w:body>"#,
+        "<w:p><w:r><w:t>Research &amp; development &#233;</w:t></w:r></w:p>",
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Princeton</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        "</w:body></w:document>",
+    );
     let text = rove::extract::docx_text(xml).unwrap();
     assert!(text.contains("Research & development é\n\n"));
     assert!(text.contains("Princeton"));
@@ -319,7 +335,8 @@ fn removing_a_folder_keeps_files_still_inside_another_chosen_folder() {
     }
     for path in ["/home/old/a.txt", "/home/old/keep/b.txt", "/home/other.txt"] {
         c.execute(
-            "INSERT INTO files(path,display_path,ext,hash,size,modified,body,pages) VALUES(?1,?2,'txt','h',1,1,'','[]')",
+            "INSERT INTO files(path, display_path, ext, hash, size, modified, body, pages)
+             VALUES(?1, ?2, 'txt', 'h', 1, 1, '', '[]')",
             rusqlite::params![path.as_bytes(), path],
         )
         .unwrap();

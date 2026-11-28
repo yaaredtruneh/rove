@@ -4,6 +4,10 @@
 //! chunk offsets, and vectors for one generation, laid out so the daemon can map the
 //! vectors instead of copying them onto its heap. A key built from the database
 //! identifies the generation it was derived from; a mismatch means "rebuild".
+
+// Mapping the file and viewing its bytes as vectors; each has a SAFETY comment.
+#![allow(unsafe_code)]
+
 use crate::{model::DIM, names::NameIndex, store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
@@ -23,40 +27,56 @@ const FORMAT: u32 = 2;
 const FILE_NAME: &str = "snapshot.bin";
 const NONE: u32 = u32::MAX;
 
+/// An indexed file, as search needs it (no text: bodies stay in SQLite).
 #[derive(Clone)]
 pub struct File {
+    /// Row id in the `files` table.
     pub id: i64,
     pub path: PathBuf,
+    /// Lowercased extension.
     pub ext: String,
     pub size: u64,
+    /// Modification time, Unix milliseconds.
     pub modified: u64,
+    /// BLAKE3 of the contents, or `metadata:size:modified` for unread formats.
     pub hash: String,
+    /// The last index attempt failed; what is indexed is an older version.
     pub stale: bool,
+    /// Byte offsets of PDF page starts in the extracted text.
     pub pages: Vec<usize>,
 }
+
+/// A passage of a file; its vector is at the same index in [`Vectors`].
 #[derive(Clone)]
 pub struct Passage {
+    /// Index into [`Snapshot::files`].
     pub file: usize,
+    /// Byte range in the file's extracted text.
     pub start: usize,
     pub end: usize,
     pub page: Option<u32>,
     pub page_end: Option<u32>,
 }
+
 /// Passage vectors: exact f32 for rescoring, plus int8 codes and per-vector scales
 /// for the full scan, which reads a quarter of the bytes.
 pub enum Vectors {
+    /// Built in memory (tests, and while writing `snapshot.bin`).
     Owned {
         exact: Vec<f32>,
         codes: Vec<i8>,
         scales: Vec<f32>,
     },
+    /// Mapped from `snapshot.bin`: `count` vectors starting at byte `offset`.
     Mapped {
         map: memmap2::Mmap,
         offset: usize,
         count: usize,
     },
 }
+
 impl Vectors {
+    /// All exact vectors, back to back, [`DIM`] floats each.
     pub fn as_slice(&self) -> &[f32] {
         match self {
             Self::Owned { exact, .. } => exact,
@@ -67,6 +87,8 @@ impl Vectors {
             },
         }
     }
+
+    /// All int8 codes, [`DIM`] per vector.
     pub fn codes(&self) -> &[i8] {
         match self {
             Self::Owned { codes, .. } => codes,
@@ -79,6 +101,8 @@ impl Vectors {
             },
         }
     }
+
+    /// One scale per vector: `exact ≈ code * scale`.
     pub fn scales(&self) -> &[f32] {
         match self {
             Self::Owned { scales, .. } => scales,
@@ -108,18 +132,26 @@ impl From<Vec<f32>> for Vectors {
         }
     }
 }
+
+/// Everything search reads for one generation.
 pub struct Snapshot {
     pub generation: u64,
+    /// Sorted by path.
     pub files: Vec<File>,
+    /// Grouped by file.
     pub passages: Vec<Passage>,
     pub vectors: Vectors,
+    /// File row id → index into `files`.
     pub ids: HashMap<i64, usize>,
+    /// The chosen folders, for the name branch's folder weighting.
     pub roots: Vec<PathBuf>,
     pub names: NameIndex,
+    /// Each file's passages as a range of `passages`.
     spans: Vec<(u32, u32)>,
 }
+
 impl Snapshot {
-    /// Passages must be grouped by file, as the index stores them.
+    /// Assembles a snapshot. Passages must be grouped by file, as the index stores them.
     pub fn new(
         generation: u64,
         files: Vec<File>,
@@ -150,13 +182,18 @@ impl Snapshot {
             spans,
         }
     }
+    /// Indices into `passages` of `file`'s passages.
     pub fn passages_of(&self, file: usize) -> Range<usize> {
         let (a, b) = self.spans[file];
         a as usize..b as usize
     }
+
+    /// The exact vector of a passage.
     pub fn vector(&self, passage: usize) -> &[f32] {
         &self.vectors.as_slice()[passage * DIM..(passage + 1) * DIM]
     }
+
+    /// Per file: whether it passes the request's folder and type filters.
     pub fn allowed(&self, req: &crate::search::Request) -> Vec<bool> {
         self.files
             .iter()
@@ -173,14 +210,17 @@ impl Snapshot {
     pub fn load(conn: &Connection, identity: &str) -> Result<Self> {
         ensure!(
             store::get(conn, "model")?.as_deref() == Some(identity),
-            "index/model mismatch or empty index; run `rove index PATH...` with a compatible model/data directory"
+            "index/model mismatch or empty index; run `rove index PATH...` with a compatible \
+             model/data directory"
         );
-        let generation = store::get(conn, "generation")?
-            .context("missing generation")?
-            .parse()?;
+        let generation = store::generation(conn)?;
         let mut files = Vec::new();
         let mut ids = HashMap::new();
-        let mut stmt = conn.prepare("SELECT id,path,ext,size,modified,hash,pages,EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path) FROM files ORDER BY path")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, path, ext, size, modified, hash, pages,
+                    EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
+             FROM files ORDER BY path",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
@@ -217,7 +257,7 @@ impl Snapshot {
                 page_end: row.get(4)?,
             });
         }
-        let roots = roots(conn)?;
+        let roots = store::paths(conn, "SELECT path FROM roots ORDER BY path")?;
         Ok(Self::new(
             generation,
             files,
@@ -248,14 +288,6 @@ pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
     }
     conn.execute_batch("COMMIT")?;
     Ok(())
-}
-fn roots(conn: &Connection) -> Result<Vec<PathBuf>> {
-    let mut stmt = conn.prepare("SELECT path FROM roots ORDER BY path")?;
-    let roots = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-        .map(|r| r.map(store::from_bytes))
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(roots)
 }
 /// Identifies one published generation of the database for derived indexes.
 pub fn key(conn: &Connection, identity: &str) -> Result<String> {
@@ -332,7 +364,7 @@ fn write(dir: &Path, key: &str, s: &Snapshot) -> Result<()> {
         meta.u64(f.size);
         meta.u64(f.modified);
         meta.bytes(f.hash.as_bytes());
-        meta.u8(f.stale as u8);
+        meta.u8(u8::from(f.stale));
         meta.u32(f.pages.len() as u32);
         for &p in &f.pages {
             meta.u64(p as u64);
@@ -393,7 +425,27 @@ fn read(path: &Path, key: &str) -> Result<Snapshot> {
     let meta_len = r.u64()? as usize;
     let offset = align(map.len() - r.0.len() + meta_len);
     let mut r = In(r.take(meta_len)?);
+    let files = read_files(&mut r)?;
+    let passages = read_passages(&mut r, files.len())?;
+    let nroots = r.u32()? as usize;
+    let roots = (0..nroots)
+        .map(|_| Ok(store::from_bytes(r.bytes()?.to_vec())))
+        .collect::<Result<_>>()?;
+    ensure!(
+        map.len() == offset + passages.len() * (DIM * 5 + 4),
+        "snapshot vector section has the wrong size"
+    );
+    let vectors = Vectors::Mapped {
+        map,
+        offset,
+        count: passages.len(),
+    };
+    Ok(Snapshot::new(generation, files, passages, vectors, roots))
+}
+
+fn read_files(r: &mut In) -> Result<Vec<File>> {
     let nfiles = r.u64()? as usize;
+    // Capacity is capped: a corrupt count must fail on truncation, not on allocation.
     let mut files = Vec::with_capacity(nfiles.min(1 << 24));
     for _ in 0..nfiles {
         let id = r.u64()? as i64;
@@ -418,12 +470,16 @@ fn read(path: &Path, key: &str) -> Result<Snapshot> {
             pages,
         });
     }
+    Ok(files)
+}
+
+fn read_passages(r: &mut In, nfiles: usize) -> Result<Vec<Passage>> {
     let npassages = r.u64()? as usize;
     let mut passages = Vec::with_capacity(npassages.min(1 << 26));
     let page = |v: u32| (v != NONE).then_some(v);
     for _ in 0..npassages {
         let file = r.u32()? as usize;
-        ensure!(file < files.len(), "snapshot passage has no file");
+        ensure!(file < nfiles, "snapshot passage has no file");
         passages.push(Passage {
             file,
             start: r.u64()? as usize,
@@ -432,20 +488,7 @@ fn read(path: &Path, key: &str) -> Result<Snapshot> {
             page_end: page(r.u32()?),
         });
     }
-    let nroots = r.u32()? as usize;
-    let roots = (0..nroots)
-        .map(|_| Ok(store::from_bytes(r.bytes()?.to_vec())))
-        .collect::<Result<_>>()?;
-    ensure!(
-        map.len() == offset + npassages * (DIM * 5 + 4),
-        "snapshot vector section has the wrong size"
-    );
-    let vectors = Vectors::Mapped {
-        map,
-        offset,
-        count: npassages,
-    };
-    Ok(Snapshot::new(generation, files, passages, vectors, roots))
+    Ok(passages)
 }
 
 #[cfg(test)]

@@ -1,0 +1,10 @@
+[profile.default]
+# Each test is its own process; a hung test fails instead of stalling the run.
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
+
+[[profile.default.overrides]]
+# The real-model lifecycle test starts a daemon and embeds documents.
+filter = "test(real_model)"
+slow-timeout = { period = "60s", terminate-after = 5 }
+threads-required = "num-cpus"

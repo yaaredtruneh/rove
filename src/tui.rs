@@ -1,17 +1,32 @@
+//! Interactive search: results update on every keystroke, and the focused result is
+//! previewed with the query's words highlighted.
+//!
+//! Queries go to the daemon from a worker thread, so typing never waits for a search.
+//! Each query carries a sequence number; a response older than the one on screen is
+//! dropped, and queries that pile up while one is running collapse into the newest.
+
 use crate::{
     daemon,
     search::{Hit, Mode, Request, Response, is_stopword},
+    ui::{ACCENT, DIM, MARK, SELECTED, elide_front, file_name, tilde},
 };
 use anyhow::Result;
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    crossterm::{
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+            KeyEventKind, KeyModifiers,
+        },
+        execute,
+    },
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span, Text},
     widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
+    io,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
@@ -19,17 +34,94 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const ACCENT: Color = Color::Rgb(122, 162, 247);
-pub(crate) const DIM: Color = Color::Rgb(110, 115, 135);
-pub(crate) const MARK: Color = Color::Rgb(255, 214, 102);
-
 const HISTORY_LIMIT: usize = 500;
+/// Redraw cadence while idle; also bounds how late a finished search appears.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// Why the search screen closed.
+#[derive(Debug, PartialEq)]
+pub enum Exit {
+    Quit,
+    /// The user asked for the folder screen.
+    Folders,
+}
+
+/// Runs interactive search until the user quits or asks for the folder screen.
+pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
+    let searcher = Searcher::spawn(dir.to_owned());
+    let mut app = App::new(History::load(dir.join("history")), limit);
+    let mut terminal = ratatui::init();
+    // Dictation tools and the clipboard paste whole phrases; take them as one edit so
+    // an embedded newline is never read as Enter.
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let outcome = (|| -> Result<Exit> {
+        loop {
+            while let Ok((seq, response)) = searcher.results.try_recv() {
+                app.receive(seq, response);
+            }
+            terminal.draw(|f| draw(f, &mut app))?;
+            if !event::poll(FRAME)? {
+                continue;
+            }
+            let step = match event::read()? {
+                Event::Paste(text) => {
+                    app.paste(&text);
+                    Step::Stay
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => app.key(key),
+                _ => Step::Stay,
+            };
+            match step {
+                Step::Stay => {}
+                Step::Exit(exit) => return Ok(exit),
+                Step::Open => app.open(),
+                Step::Reveal => app.reveal(),
+            }
+            if let Some(job) = app.take_search() {
+                searcher.jobs.send(job)?;
+            }
+        }
+    })();
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    outcome
+}
+
+type Job = (u64, Request);
+type Answer = (u64, Result<Response, String>);
+
+/// The worker thread that sends queries to the daemon.
+struct Searcher {
+    jobs: mpsc::Sender<Job>,
+    results: mpsc::Receiver<Answer>,
+}
+
+impl Searcher {
+    fn spawn(dir: PathBuf) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (done, results) = mpsc::channel::<Answer>();
+        thread::spawn(move || {
+            while let Ok(mut job) = queue.recv() {
+                // Only the newest of the queries typed meanwhile matters.
+                while let Ok(newer) = queue.try_recv() {
+                    job = newer;
+                }
+                let answer = daemon::query(&dir, &job.1).map_err(|e| format!("{e:#}"));
+                if done.send((job.0, answer)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { jobs, results }
+    }
+}
 
 /// Past searches, oldest first, persisted one per line in the data directory.
 struct History {
     entries: Vec<String>,
     path: Option<PathBuf>,
 }
+
 impl History {
     fn load(path: PathBuf) -> Self {
         let entries = std::fs::read_to_string(&path)
@@ -43,7 +135,8 @@ impl History {
             path: Some(path),
         }
     }
-    /// Remember a search as the most recent entry, without duplicates.
+
+    /// Remembers a search as the most recent entry, without duplicates.
     fn record(&mut self, query: &str) {
         let query = query.trim();
         if query.is_empty() {
@@ -57,12 +150,14 @@ impl History {
             let _ = std::fs::write(path, self.entries.join("\n") + "\n");
         }
     }
+
     fn older(&self, current: Option<usize>) -> Option<usize> {
         match current {
             None => self.entries.len().checked_sub(1),
             Some(i) => Some(i.saturating_sub(1)),
         }
     }
+
     /// The next newer entry, or None when stepping past the newest.
     fn newer(&self, current: usize) -> Option<usize> {
         (current + 1 < self.entries.len()).then_some(current + 1)
@@ -75,12 +170,25 @@ fn next_mode(mode: Mode, forward: bool) -> Mode {
     ORDER[if forward { (i + 1) % 4 } else { (i + 3) % 4 }]
 }
 
+/// What the screen should do after a key.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Stay,
+    Exit(Exit),
+    Open,
+    Reveal,
+}
+
 struct App {
     query: String,
     history: History,
     /// Index into history while walking it with the arrow keys.
     browsing: Option<usize>,
     mode: Mode,
+    limit: usize,
+    /// The query or mode changed and a search should be sent.
+    edited: bool,
+    /// Sequence number of the latest query, and of the one whose results are shown.
     seq: u64,
     shown_seq: u64,
     results: Vec<Hit>,
@@ -89,10 +197,31 @@ struct App {
     status: Option<String>,
     error: Option<String>,
 }
+
 impl App {
+    fn new(history: History, limit: usize) -> Self {
+        Self {
+            query: String::new(),
+            history,
+            browsing: None,
+            mode: Mode::Hybrid,
+            limit,
+            edited: false,
+            seq: 0,
+            shown_seq: 0,
+            results: Vec::new(),
+            list: ListState::default(),
+            latency_ms: None,
+            status: None,
+            error: None,
+        }
+    }
+
     fn selected(&self) -> Option<&Hit> {
         self.list.selected().and_then(|i| self.results.get(i))
     }
+
+    /// The query's words worth highlighting.
     fn terms(&self) -> Vec<String> {
         self.query
             .split(|c: char| !c.is_alphanumeric())
@@ -100,213 +229,152 @@ impl App {
             .map(str::to_lowercase)
             .collect()
     }
-}
 
-/// Why the search screen closed.
-#[derive(Debug, PartialEq)]
-pub enum Exit {
-    Quit,
-    /// The user asked for the folder screen.
-    Folders,
-}
-
-/// Interactive search: results update on every keystroke and the focused result
-/// is previewed with query terms highlighted. Talks to `rove daemon`.
-pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
-    let (jobs, job_rx) = mpsc::channel::<(u64, Request)>();
-    let (done, results) = mpsc::channel::<(u64, std::result::Result<Response, String>)>();
-    let worker_dir = dir.to_owned();
-    thread::spawn(move || {
-        while let Ok(mut job) = job_rx.recv() {
-            // Skip queries superseded by later keystrokes.
-            while let Ok(newer) = job_rx.try_recv() {
-                job = newer;
-            }
-            let outcome = daemon::query(&worker_dir, &job.1).map_err(|e| format!("{e:#}"));
-            if done.send((job.0, outcome)).is_err() {
-                break;
-            }
+    fn receive(&mut self, seq: u64, answer: Result<Response, String>) {
+        if seq < self.shown_seq {
+            return;
         }
-    });
-
-    let mut app = App {
-        query: String::new(),
-        history: History::load(dir.join("history")),
-        browsing: None,
-        mode: Mode::Hybrid,
-        seq: 0,
-        shown_seq: 0,
-        results: Vec::new(),
-        list: ListState::default(),
-        latency_ms: None,
-        status: None,
-        error: None,
-    };
-    let mut terminal = ratatui::init();
-    // Dictation tools and the clipboard paste whole phrases; take them as one edit
-    // so an embedded newline is never read as Enter.
-    let _ = ratatui::crossterm::execute!(
-        std::io::stdout(),
-        ratatui::crossterm::event::EnableBracketedPaste
-    );
-    let outcome = (|| -> Result<Exit> {
-        loop {
-            while let Ok((seq, outcome)) = results.try_recv() {
-                if seq < app.shown_seq {
-                    continue;
-                }
-                app.shown_seq = seq;
-                match outcome {
-                    Ok(r) => {
-                        app.latency_ms = r.timings.client_total_ms;
-                        app.results = r.results;
-                        app.list.select((!app.results.is_empty()).then_some(0));
-                        app.error = None;
-                    }
-                    Err(e) => app.error = Some(e),
-                }
+        self.shown_seq = seq;
+        match answer {
+            Ok(r) => {
+                self.latency_ms = r.timings.client_total_ms;
+                self.results = r.results;
+                self.list.select((!self.results.is_empty()).then_some(0));
+                self.error = None;
             }
-            terminal.draw(|f| draw(f, &mut app))?;
-            if !event::poll(Duration::from_millis(16))? {
-                continue;
-            }
-            let mut changed = false;
-            let key = match event::read()? {
-                Event::Paste(text) => {
-                    let text: String = text
-                        .chars()
-                        .map(|c| if c.is_control() { ' ' } else { c })
-                        .collect();
-                    app.query.push_str(&text);
-                    app.browsing = None;
-                    changed = true;
-                    None
-                }
-                Event::Key(key) if key.kind == KeyEventKind::Press => Some(key),
-                _ => None,
-            };
-            if let Some(key) = key {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let editing = matches!(
-                    key.code,
-                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc
-                ) && !(ctrl && key.code == KeyCode::Char('c'));
-                if editing {
-                    app.browsing = None;
-                }
-                match key.code {
-                    KeyCode::Char('c') if ctrl => {
-                        app.history.record(&app.query);
-                        return Ok(Exit::Quit);
-                    }
-                    KeyCode::Char('s') if ctrl => return Ok(Exit::Folders),
-                    KeyCode::Esc if app.query.is_empty() => return Ok(Exit::Quit),
-                    KeyCode::Esc => {
-                        remember_if_useful(&mut app);
-                        app.query.clear();
-                        changed = true;
-                    }
-                    KeyCode::Char('u') if ctrl => {
-                        remember_if_useful(&mut app);
-                        app.query.clear();
-                        changed = true;
-                    }
-                    KeyCode::Char('w') if ctrl => {
-                        let trimmed = app.query.trim_end().len();
-                        let cut = app.query[..trimmed].rfind(' ').map_or(0, |i| i + 1);
-                        app.query.truncate(cut);
-                        changed = true;
-                    }
-                    KeyCode::Up if app.query.is_empty() || app.browsing.is_some() => {
-                        if let Some(i) = app.history.older(app.browsing) {
-                            app.browsing = Some(i);
-                            app.query = app.history.entries[i].clone();
-                            changed = true;
-                        }
-                    }
-                    KeyCode::Down if app.browsing.is_some() => {
-                        app.browsing = app.browsing.and_then(|i| app.history.newer(i));
-                        app.query = app
-                            .browsing
-                            .map_or_else(String::new, |i| app.history.entries[i].clone());
-                        changed = true;
-                    }
-                    KeyCode::Right if app.browsing.is_some() => app.browsing = None,
-                    KeyCode::Up => app.list.select_previous(),
-                    KeyCode::Char('p') if ctrl => app.list.select_previous(),
-                    KeyCode::Down => app.list.select_next(),
-                    KeyCode::Char('n') if ctrl => app.list.select_next(),
-                    KeyCode::Char('o') if ctrl => reveal(&mut app),
-                    KeyCode::Enter => open(&mut app),
-                    KeyCode::Tab | KeyCode::BackTab => {
-                        app.mode = next_mode(app.mode, key.code == KeyCode::Tab);
-                        changed = true;
-                    }
-                    KeyCode::Backspace => {
-                        app.query.pop();
-                        changed = true;
-                    }
-                    KeyCode::Char(c) if !ctrl => {
-                        app.query.push(c);
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            }
-            if changed {
-                app.seq += 1;
-                app.status = None;
-                if app.query.trim().is_empty() {
-                    app.shown_seq = app.seq;
-                    app.results.clear();
-                    app.list.select(None);
-                    app.latency_ms = None;
-                } else {
-                    jobs.send((
-                        app.seq,
-                        Request {
-                            version: 1,
-                            query: app.query.clone(),
-                            mode: app.mode,
-                            limit,
-                            directory: None,
-                            file_type: None,
-                        },
-                    ))?;
-                }
-            }
+            Err(e) => self.error = Some(e),
         }
-    })();
-    let _ = ratatui::crossterm::execute!(
-        std::io::stdout(),
-        ratatui::crossterm::event::DisableBracketedPaste
-    );
-    ratatui::restore();
-    outcome
-}
+    }
 
-/// Keep a search that was abandoned only if it actually found something.
-fn remember_if_useful(app: &mut App) {
-    if !app.results.is_empty() {
-        app.history.record(&app.query);
+    fn paste(&mut self, text: &str) {
+        let text: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        self.query.push_str(&text);
+        self.browsing = None;
+        self.edited = true;
     }
-}
-fn open(app: &mut App) {
-    app.history.record(&app.query);
-    if let Some(hit) = app.selected() {
-        let path = hit.path.clone();
-        app.status = Some(match Command::new("open").arg(&path).status() {
-            Ok(s) if s.success() => format!("Opened {}", file_name(&path)),
-            _ => format!("Could not open {}", path.display()),
-        });
+
+    fn key(&mut self, key: KeyEvent) -> Step {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let typing = matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc
+        );
+        if typing && !(ctrl && key.code == KeyCode::Char('c')) {
+            self.browsing = None;
+        }
+        let browsing = self.browsing.is_some();
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                self.history.record(&self.query);
+                return Step::Exit(Exit::Quit);
+            }
+            KeyCode::Char('s') if ctrl => return Step::Exit(Exit::Folders),
+            KeyCode::Esc if self.query.is_empty() => return Step::Exit(Exit::Quit),
+            KeyCode::Esc => self.clear(),
+            KeyCode::Char('u') if ctrl => self.clear(),
+            KeyCode::Char('w') if ctrl => self.delete_word(),
+            KeyCode::Up if self.query.is_empty() || browsing => self.history_older(),
+            KeyCode::Down if browsing => self.history_newer(),
+            KeyCode::Right if browsing => self.browsing = None,
+            KeyCode::Up => self.list.select_previous(),
+            KeyCode::Char('p') if ctrl => self.list.select_previous(),
+            KeyCode::Down => self.list.select_next(),
+            KeyCode::Char('n') if ctrl => self.list.select_next(),
+            KeyCode::Char('o') if ctrl => return Step::Reveal,
+            KeyCode::Enter => return Step::Open,
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.mode = next_mode(self.mode, key.code == KeyCode::Tab);
+                self.edited = true;
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.edited = true;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.query.push(c);
+                self.edited = true;
+            }
+            _ => {}
+        }
+        Step::Stay
     }
-}
-fn reveal(app: &mut App) {
-    app.history.record(&app.query);
-    if let Some(hit) = app.selected() {
-        let path = hit.path.clone();
-        let _ = Command::new("open").arg("-R").arg(&path).status();
-        app.status = Some(format!("Revealed {} in Finder", file_name(&path)));
+
+    /// Clears the query, remembering it only if it found something.
+    fn clear(&mut self) {
+        if !self.results.is_empty() {
+            self.history.record(&self.query);
+        }
+        self.query.clear();
+        self.edited = true;
+    }
+
+    fn delete_word(&mut self) {
+        let trimmed = self.query.trim_end().len();
+        let cut = self.query[..trimmed].rfind(' ').map_or(0, |i| i + 1);
+        self.query.truncate(cut);
+        self.edited = true;
+    }
+
+    fn history_older(&mut self) {
+        if let Some(i) = self.history.older(self.browsing) {
+            self.browsing = Some(i);
+            self.query = self.history.entries[i].clone();
+            self.edited = true;
+        }
+    }
+
+    fn history_newer(&mut self) {
+        self.browsing = self.browsing.and_then(|i| self.history.newer(i));
+        self.query = self
+            .browsing
+            .map_or_else(String::new, |i| self.history.entries[i].clone());
+        self.edited = true;
+    }
+
+    /// The search to send after an edit. An empty query clears the results instead.
+    fn take_search(&mut self) -> Option<Job> {
+        if !std::mem::take(&mut self.edited) {
+            return None;
+        }
+        self.seq += 1;
+        self.status = None;
+        if self.query.trim().is_empty() {
+            self.shown_seq = self.seq;
+            self.results.clear();
+            self.list.select(None);
+            self.latency_ms = None;
+            return None;
+        }
+        let request = Request {
+            version: 1,
+            query: self.query.clone(),
+            mode: self.mode,
+            limit: self.limit,
+            directory: None,
+            file_type: None,
+        };
+        Some((self.seq, request))
+    }
+
+    fn open(&mut self) {
+        self.history.record(&self.query);
+        if let Some(path) = self.selected().map(|h| h.path.clone()) {
+            self.status = Some(match Command::new("open").arg(&path).status() {
+                Ok(s) if s.success() => format!("Opened {}", file_name(&path)),
+                _ => format!("Could not open {}", path.display()),
+            });
+        }
+    }
+
+    fn reveal(&mut self) {
+        self.history.record(&self.query);
+        if let Some(path) = self.selected().map(|h| h.path.clone()) {
+            let _ = Command::new("open").arg("-R").arg(&path).status();
+            self.status = Some(format!("Revealed {} in Finder", file_name(&path)));
+        }
     }
 }
 
@@ -322,7 +390,13 @@ fn draw(f: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(body);
     draw_results(f, app, left);
     draw_preview(f, app, right);
-    let hint = app.status.clone().unwrap_or_else(|| match app.browsing {
+    let hint = app.status.clone().unwrap_or_else(|| hint(app));
+    f.render_widget(Paragraph::new(hint).fg(DIM), footer);
+}
+
+/// The footer: the keys that do something right now.
+fn hint(app: &App) -> String {
+    match app.browsing {
         Some(i) => format!(
             "history {}/{}   ↑ older   ↓ newer   → keep   ⏎ open top result",
             app.history.entries.len() - i,
@@ -332,12 +406,10 @@ fn draw(f: &mut Frame, app: &mut App) {
             "↑ history   ⇥/⇧⇥ mode   ^S folders   esc quit".into()
         }
         None if app.query.is_empty() => "type to search   ⇥/⇧⇥ mode   ^S folders   esc quit".into(),
-        None => {
-            "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥/⇧⇥ mode   ^U clear   ^S folders   esc quit"
-                .into()
-        }
-    });
-    f.render_widget(Paragraph::new(hint).fg(DIM), footer);
+        None => "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥/⇧⇥ mode   ^U clear   ^S folders   \
+                 esc quit"
+            .into(),
+    }
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect) {
@@ -373,13 +445,11 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM));
     if let Some(e) = &app.error {
-        f.render_widget(
-            Paragraph::new(e.as_str())
-                .fg(Color::Red)
-                .wrap(Wrap { trim: true })
-                .block(block),
-            area,
-        );
+        let error = Paragraph::new(e.as_str())
+            .fg(Color::Red)
+            .wrap(Wrap { trim: true })
+            .block(block);
+        f.render_widget(error, area);
         return;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -408,7 +478,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::new().bg(Color::Rgb(40, 44, 62)))
+        .highlight_style(Style::new().bg(SELECTED))
         .highlight_symbol("▌");
     f.render_stateful_widget(list, area, &mut app.list);
 }
@@ -429,40 +499,41 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
     ];
     match &hit.excerpt {
-        Some(excerpt) => {
-            let terms = app.terms();
-            let paragraphs: Vec<_> = excerpt
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .collect();
-            // Start one paragraph (usually a heading) before the best-matching one.
-            let best = paragraphs
-                .iter()
-                .enumerate()
-                .max_by_key(|(i, p)| (matches(p, &terms), std::cmp::Reverse(*i)))
-                .filter(|(_, p)| matches(p, &terms) > (0, 0))
-                .map_or(0, |(i, _)| i);
-            let first = best.saturating_sub(1);
-            if first > 0 {
-                lines.push(Line::from("…".fg(DIM)));
-            }
-            for paragraph in &paragraphs[first..] {
-                lines.extend(paragraph.lines().map(|l| highlight(l, &terms)));
-                lines.push(Line::from(""));
-            }
-            if hit.excerpt_truncated {
-                lines.push(Line::from("…".fg(DIM)));
-            }
-        }
+        Some(excerpt) => lines.extend(excerpt_lines(excerpt, hit.excerpt_truncated, &app.terms())),
         None => lines.push(Line::from("No content preview (matched by name).".fg(DIM))),
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
+    let preview = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(block);
+    f.render_widget(preview, area);
+}
+
+/// The excerpt from one paragraph (usually a heading) before the best-matching one.
+fn excerpt_lines<'a>(excerpt: &'a str, truncated: bool, terms: &[String]) -> Vec<Line<'a>> {
+    let paragraphs: Vec<_> = excerpt
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let best = paragraphs
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, p)| (matches(p, terms), std::cmp::Reverse(*i)))
+        .filter(|(_, p)| matches(p, terms) > (0, 0))
+        .map_or(0, |(i, _)| i);
+    let first = best.saturating_sub(1);
+    let mut lines = Vec::new();
+    if first > 0 {
+        lines.push(Line::from("…".fg(DIM)));
+    }
+    for paragraph in &paragraphs[first..] {
+        lines.extend(paragraph.lines().map(|l| highlight(l, terms)));
+        lines.push(Line::from(""));
+    }
+    if truncated {
+        lines.push(Line::from("…".fg(DIM)));
+    }
+    lines
 }
 
 /// (distinct terms, total occurrences) of query terms that prefix words in `text`.
@@ -482,24 +553,25 @@ fn matches(text: &str, terms: &[String]) -> (usize, usize) {
         .count();
     (distinct, total)
 }
-/// Emphasize words in `text` that start with any query term, case-insensitively.
+
+/// Emphasizes words in `text` that start with any query term, case-insensitively.
 fn highlight<'a>(text: &'a str, terms: &[String]) -> Line<'a> {
     let mark = Style::new().fg(Color::Black).bg(MARK);
     let mut spans = Vec::new();
     let mut plain_start = 0;
-    let mut i = 0;
-    let bytes: Vec<(usize, char)> = text.char_indices().collect();
-    while i < bytes.len() {
-        if !bytes[i].1.is_alphanumeric() {
-            i += 1;
+    let mut words = text.char_indices().peekable();
+    while let Some((start, c)) = words.next() {
+        if !c.is_alphanumeric() {
             continue;
         }
-        let start = bytes[i].0;
-        let mut j = i;
-        while j < bytes.len() && bytes[j].1.is_alphanumeric() {
-            j += 1;
+        let mut end = start + c.len_utf8();
+        while let Some(&(i, c)) = words.peek() {
+            if !c.is_alphanumeric() {
+                break;
+            }
+            end = i + c.len_utf8();
+            words.next();
         }
-        let end = bytes.get(j).map_or(text.len(), |b| b.0);
         let word = text[start..end].to_lowercase();
         if terms.iter().any(|t| word.starts_with(t.as_str())) {
             if plain_start < start {
@@ -508,7 +580,6 @@ fn highlight<'a>(text: &'a str, terms: &[String]) -> Line<'a> {
             spans.push(Span::styled(&text[start..end], mark));
             plain_start = end;
         }
-        i = j;
     }
     if plain_start < text.len() {
         spans.push(Span::raw(&text[plain_start..]));
@@ -516,6 +587,7 @@ fn highlight<'a>(text: &'a str, terms: &[String]) -> Line<'a> {
     Line::from(spans)
 }
 
+/// "12 KB · 2024-03-01 · page 3 · matched by name, text".
 fn details(hit: &Hit) -> String {
     let mut parts = vec![size(hit.size), date(hit.modified_unix_ms)];
     match (hit.page, hit.page_end) {
@@ -529,13 +601,15 @@ fn details(hit: &Hit) -> String {
     }
     parts.join(" · ")
 }
+
 fn size(bytes: u64) -> String {
     match bytes {
         b if b < 1024 => format!("{b} B"),
         b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.),
-        b => format!("{:.1} MB", b as f64 / 1048576.),
+        b => format!("{:.1} MB", b as f64 / 1_048_576.),
     }
 }
+
 /// Civil date from Unix milliseconds (UTC), without a date library.
 fn date(ms: u64) -> String {
     let days = (ms / 86_400_000) as i64 + 719_468;
@@ -549,50 +623,12 @@ fn date(ms: u64) -> String {
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y}-{m:02}-{d:02}")
 }
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-}
-pub(crate) fn tilde(path: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|h| path.strip_prefix(h).ok()) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
-}
-/// Keep the most specific (trailing) path components that fit in `width` columns.
-pub(crate) fn elide_front(path: &str, width: usize) -> String {
-    if path.chars().count() <= width {
-        return path.to_owned();
-    }
-    let mut kept = String::new();
-    for part in path.rsplit('/') {
-        let candidate = if kept.is_empty() {
-            part.to_owned()
-        } else {
-            format!("{part}/{kept}")
-        };
-        if candidate.chars().count() + 2 > width {
-            break;
-        }
-        kept = candidate;
-    }
-    if kept.is_empty() {
-        let tail: String = path.chars().rev().take(width.saturating_sub(1)).collect();
-        return format!("…{}", tail.chars().rev().collect::<String>());
-    }
-    format!("…/{kept}")
-}
+
+/// A short colored label for the result list.
 fn type_tag(path: &Path) -> (&'static str, Color) {
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    match ext.as_str() {
+    match crate::extract::extension(path).as_str() {
         "pdf" => ("PDF", Color::Rgb(247, 118, 142)),
-        "docx" | "doc" | "pages" | "rtf" => ("DOC", Color::Rgb(122, 162, 247)),
+        "docx" | "doc" | "pages" | "rtf" => ("DOC", ACCENT),
         "md" | "markdown" | "txt" | "rst" => ("TXT", Color::Rgb(158, 206, 106)),
         "py" | "c" | "h" | "rs" | "js" | "ts" | "go" => ("CODE", Color::Rgb(187, 154, 247)),
         "png" | "jpg" | "jpeg" | "heic" | "gif" => ("IMG", Color::Rgb(224, 175, 104)),
@@ -604,12 +640,28 @@ fn type_tag(path: &Path) -> (&'static str, Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn history_dedupes_caps_and_walks() {
-        let mut h = History {
+
+    fn app() -> App {
+        let history = History {
             entries: Vec::new(),
             path: None,
         };
+        App::new(history, 10)
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Step {
+        app.key(KeyEvent::new(code, modifiers))
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn history_dedupes_caps_and_walks() {
+        let mut h = app().history;
         for q in ["lease", "  ", "cv", "lease"] {
             h.record(q);
         }
@@ -625,6 +677,92 @@ mod tests {
         assert_eq!(h.entries.len(), HISTORY_LIMIT);
         assert_eq!(h.entries.last().unwrap(), &(HISTORY_LIMIT + 9).to_string());
     }
+
+    #[test]
+    fn typing_sends_one_search_per_edit_and_empty_clears() {
+        let mut app = app();
+        typed(&mut app, "lease");
+        let (seq, request) = app.take_search().unwrap();
+        assert_eq!(
+            (seq, request.query.as_str(), request.limit),
+            (1, "lease", 10)
+        );
+        assert!(app.take_search().is_none());
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.take_search().unwrap().1.mode, Mode::Name);
+
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert!(app.take_search().is_none());
+        assert_eq!(app.shown_seq, app.seq);
+    }
+
+    #[test]
+    fn stale_answers_are_dropped() {
+        let mut app = app();
+        let response = Response {
+            version: 1,
+            generation: 2,
+            results: Vec::new(),
+            timings: crate::search::Timings::default(),
+        };
+        app.receive(2, Ok(response));
+        app.receive(1, Err("old".into()));
+        assert!(app.error.is_none());
+        app.receive(3, Err("daemon gone".into()));
+        assert_eq!(app.error.as_deref(), Some("daemon gone"));
+    }
+
+    #[test]
+    fn keys_map_to_actions() {
+        let mut app = app();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL),
+            Step::Exit(Exit::Folders)
+        );
+        typed(&mut app, "cv");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE),
+            Step::Open
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL),
+            Step::Reveal
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE),
+            Step::Stay
+        );
+        assert!(app.query.is_empty());
+        assert_eq!(
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE),
+            Step::Exit(Exit::Quit)
+        );
+    }
+
+    #[test]
+    fn up_on_an_empty_query_walks_history() {
+        let mut app = app();
+        app.history.record("lease");
+        app.history.record("cv");
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.query, "cv");
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.query, "lease");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.query, "cv");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!((app.query.as_str(), app.browsing), ("", None));
+    }
+
+    #[test]
+    fn pasted_newlines_become_spaces() {
+        let mut app = app();
+        app.paste("written\nnotice");
+        assert_eq!(app.query, "written notice");
+        assert!(app.take_search().is_some());
+    }
+
     #[test]
     fn mode_cycles_both_ways() {
         let mut m = Mode::Hybrid;
@@ -635,20 +773,13 @@ mod tests {
         assert_eq!(next_mode(Mode::Hybrid, false), Mode::Semantic);
         assert_eq!(next_mode(next_mode(Mode::Text, true), false), Mode::Text);
     }
+
     #[test]
     fn civil_dates() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1_709_251_200_000), "2024-03-01");
     }
-    #[test]
-    fn elides_leading_path_components() {
-        assert_eq!(elide_front("~/a/b", 20), "~/a/b");
-        assert_eq!(
-            elide_front("~/Home/Rove/testdata/demo-home/Documents/Career", 22),
-            "…/Documents/Career"
-        );
-        assert_eq!(elide_front("~/averyveryverylongname", 8), "…ongname");
-    }
+
     #[test]
     fn highlight_marks_prefix_matches_only() {
         let line = highlight(
@@ -662,5 +793,14 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(marked, ["Princeton", "Computer"]);
+    }
+
+    #[test]
+    fn the_excerpt_starts_just_before_the_best_paragraph() {
+        let excerpt = "Intro\n\n# Terms\n\nThe lease ends in May.\n\nOther";
+        let lines = excerpt_lines(excerpt, false, &["lease".into()]);
+        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(text[..3], ["…", "# Terms", ""]);
+        assert_eq!(text[3], "The lease ends in May.");
     }
 }

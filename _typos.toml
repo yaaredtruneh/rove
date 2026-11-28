@@ -1,0 +1,8 @@
+[files]
+extend-exclude = ["testdata/", "benchmarks/data/", "benchmarks/results/", "tests/fixtures/", "*.json"]
+
+[default.extend-words]
+# A crate name, a macOS metadata key, and a search prefix in a test.
+ratatui = "ratatui"
+Froms = "Froms"
+comput = "comput"

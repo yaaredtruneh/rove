@@ -10,7 +10,10 @@ use rove::{
     search::{Mode, Request},
     store,
 };
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 #[command(
@@ -86,9 +89,8 @@ enum Cmd {
     },
     /// Search quality on a labeled suite (development)
     Evaluate {
-        #[arg(long, conflicts_with = "queries")]
-        direct: bool,
-        /// Labeled known-item suite, e.g. testdata/demo-home.queries.json
+        /// Labeled known-item suite, e.g. testdata/demo-home.queries.json; without it,
+        /// the authored fixtures in tests/fixtures
         #[arg(long)]
         queries: Option<PathBuf>,
     },
@@ -102,87 +104,92 @@ enum ModelAction {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     if let Some(Cmd::Extract { path, output }) = &cli.command {
         return commands::extract_child(path, output);
     }
-    let dir = match cli.data_dir {
+    let dir = match cli.data_dir.take() {
         Some(dir) => dir,
         None => commands::default_dir()?,
     };
     let threads = usize::from(cli.threads);
     let limit = usize::from(cli.limit);
-    match cli.command {
-        Some(Cmd::Model {
+    match cli.command.take() {
+        Some(command) => subcommand(command, &dir, threads, limit),
+        None if cli.query.is_some() => search_once(cli, &dir, threads),
+        None => commands::start(&dir, threads, limit),
+    }
+}
+
+fn subcommand(command: Cmd, dir: &Path, threads: usize, limit: usize) -> Result<()> {
+    match command {
+        Cmd::Model {
             action: ModelAction::Fetch,
-        }) => {
-            store::private_dir(&dir)?;
+        } => {
+            store::private_dir(dir)?;
             model::fetch(&dir.join("model"))?;
             eprintln!("Model ready. Next: rove index PATH...");
         }
-        Some(Cmd::Index { paths }) => commands::index_command(&dir, paths, threads)?,
-        Some(Cmd::Setup) => {
-            if commands::setup(&dir, threads)? {
-                commands::search_screen(&dir, threads, limit)?;
+        Cmd::Index { paths } => commands::index_command(dir, paths, threads)?,
+        Cmd::Setup => {
+            if commands::setup(dir, threads)? {
+                commands::search_screen(dir, threads, limit)?;
             }
         }
-        Some(Cmd::Reset { yes }) => commands::reset(&dir, yes)?,
-        Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
-        Some(Cmd::Stop) => {
-            let was = if daemon::stop(&dir)? {
+        Cmd::Reset { yes } => commands::reset(dir, yes)?,
+        Cmd::Daemon => daemon::serve(dir, threads)?,
+        Cmd::Stop => {
+            let was = if daemon::stop(dir)? {
                 "stopped"
             } else {
                 "was not running"
             };
             eprintln!("Rove daemon {was}.");
         }
-        Some(Cmd::Tui) => commands::search_screen(&dir, threads, limit)?,
-        Some(Cmd::Status) => commands::status(&dir)?,
-        Some(Cmd::Bench {
+        Cmd::Tui => commands::search_screen(dir, threads, limit)?,
+        Cmd::Status => commands::status(dir)?,
+        Cmd::Bench {
             chunks,
             runs,
             ipc,
             prepare,
             engine,
-        }) => {
+        } => {
             if prepare {
                 let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
-                bench::prepare_engine(&dir, chunks, threads)?;
+                bench::prepare_engine(dir, chunks, threads)?;
             } else if ipc || engine {
-                bench::engine_bench(&dir, runs, threads, ipc)?;
+                bench::engine_bench(dir, runs, threads, ipc)?;
             } else {
-                bench::experiment(&dir, chunks, runs, threads)?;
+                bench::experiment(dir, chunks, runs, threads)?;
             }
         }
-        Some(Cmd::Evaluate { direct, queries }) => match queries {
-            Some(queries) => eval::run(&dir, threads, &queries)?,
-            None if direct => bench::quality_direct(&dir, threads)?,
-            None => bench::quality_engine(&dir, threads)?,
+        Cmd::Evaluate { queries } => match queries {
+            Some(queries) => eval::run(dir, threads, &queries)?,
+            None => bench::quality_engine(dir, threads)?,
         },
-        Some(Cmd::Extract { .. }) => unreachable!("handled before the data directory"),
-        None => match cli.query {
-            None => commands::start(&dir, threads, limit)?,
-            Some(query) => {
-                let request = Request {
-                    version: 1,
-                    query,
-                    mode: cli.mode,
-                    limit,
-                    directory: cli.directory.map(|p| p.canonicalize()).transpose()?,
-                    file_type: cli
-                        .file_type
-                        .map(|s| s.trim_start_matches('.').to_lowercase()),
-                };
-                let output = match (cli.json, cli.print0) {
-                    (true, _) => Output::Json,
-                    (_, true) => Output::Nul,
-                    _ => Output::Lines,
-                };
-                commands::search(&dir, threads, &request, output)?;
-            }
-        },
+        Cmd::Extract { .. } => unreachable!("handled before the data directory"),
     }
     Ok(())
+}
+
+fn search_once(cli: Cli, dir: &Path, threads: usize) -> Result<()> {
+    let request = Request {
+        version: 1,
+        query: cli.query.unwrap_or_default(),
+        mode: cli.mode,
+        limit: usize::from(cli.limit),
+        directory: cli.directory.map(|p| p.canonicalize()).transpose()?,
+        file_type: cli
+            .file_type
+            .map(|s| s.trim_start_matches('.').to_lowercase()),
+    };
+    let output = match (cli.json, cli.print0) {
+        (true, _) => Output::Json,
+        (_, true) => Output::Nul,
+        _ => Output::Lines,
+    };
+    commands::search(dir, threads, &request, output)
 }
 
 fn main() {

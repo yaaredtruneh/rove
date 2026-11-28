@@ -7,9 +7,10 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let len = a.len().min(b.len());
     #[cfg(target_arch = "aarch64")]
     {
-        use std::arch::aarch64::*;
+        use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
         // SAFETY: NEON is baseline on our aarch64 targets. Each iteration loads
         // 16 elements from both slices only while those elements are in bounds.
+        #[allow(unsafe_code)]
         unsafe {
             let (mut x0, mut x1, mut x2, mut x3) = (
                 vdupq_n_f32(0.),
@@ -72,10 +73,14 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     let len = a.len().min(b.len());
     #[cfg(target_arch = "aarch64")]
     {
-        use std::arch::aarch64::*;
+        use std::arch::aarch64::{
+            vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s8, vld1q_s8, vmull_high_s8, vmull_s8,
+            vpadalq_s16,
+        };
         // SAFETY: NEON is baseline on aarch64. Loads stay within `len`. Each i16
         // product is at most 127², and pairwise accumulation into i32 cannot overflow
         // for vectors shorter than 2^16 elements.
+        #[allow(unsafe_code)]
         unsafe {
             let (mut x0, mut x1) = (vdupq_n_s32(0), vdupq_n_s32(0));
             let mut i = 0;
@@ -113,7 +118,11 @@ mod tests {
         for n in [0, 1, 15, 16, 17, 383, 384] {
             let a: Vec<i8> = (0..n).map(|i| (i * 37 % 255 - 127) as i8).collect();
             let b: Vec<i8> = (0..n).map(|i| (i * 91 % 255 - 127) as i8).collect();
-            let expected: i32 = a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum();
+            let expected: i32 = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                .sum();
             assert_eq!(dot_i8(&a, &b), expected);
         }
         let a: Vec<f32> = (0..384)

@@ -108,9 +108,9 @@ fn window_end(text: &str, offsets: &[(usize, usize)], first: usize) -> (usize, b
     (last, heading == Some(last))
 }
 
-/// Page number containing byte `at`. A passage ending exactly at a page start ends on
-/// the previous page.
-fn page_of(pages: &[usize], at: usize, starting: bool) -> Option<u32> {
+/// Page number containing byte `at`, given page start offsets; None without pages. A
+/// range ending exactly at a page start (`starting` false) ends on the previous page.
+pub fn page_of(pages: &[usize], at: usize, starting: bool) -> Option<u32> {
     let page = if starting {
         pages.partition_point(|&p| p <= at)
     } else {

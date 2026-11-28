@@ -5,9 +5,15 @@
 //! indexed root count at lower weight. Every query word must match: exactly, as a prefix,
 //! within one edit (typo), or as initials.
 use crate::{search::is_stopword, snapshot::File};
-use std::{collections::HashMap, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{
+    collections::HashMap,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 use unicode_normalization::UnicodeNormalization;
 
+/// How a vocabulary entry relates to a file: a word of its name, its whole stem with
+/// separators removed, its initials, or a word of a folder between the root and it.
 const TOKEN: u8 = 0;
 const WHOLE: u8 = 1;
 const ACRONYM: u8 = 2;
@@ -37,8 +43,8 @@ pub fn words(s: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
             }
         })
 }
-/// Split one word at case and letter/digit changes: "CV2024" → cv, 2024;
-/// "ZoomInstaller" → zoom, installer.
+/// Split one word at case and letter/digit changes: `CV2024` → cv, 2024;
+/// `ZoomInstaller` → zoom, installer.
 fn pieces(word: &str) -> Vec<String> {
     if word.chars().count() > MAX_SPLIT {
         return vec![fold(word)];
@@ -97,64 +103,71 @@ fn containing_root(roots: &[&[u8]], dir: &[u8]) -> Option<usize> {
         (dir.starts_with(r) && matches!(dir.get(r.len()), None | Some(b'/'))).then_some(r.len())
     })
 }
+/// Every file's name terms, sorted, with posting lists and a by-length index for typo
+/// lookups.
 #[derive(Default)]
 pub struct NameIndex {
     vocab: Vec<String>,
+    /// Per vocabulary entry: (file, kind).
     postings: Vec<Vec<(u32, u8)>>,
+    /// Vocabulary ids by term length in characters.
     by_len: Vec<Vec<u32>>,
+    /// Words in each file's stem; an exact match of all of them ranks first.
     stem_len: Vec<u8>,
 }
+
+/// The terms for one file's name and folders, with their kinds, and the stem's word count.
+fn file_terms(path: &Path, roots: &[&[u8]]) -> (Vec<(String, u8)>, usize) {
+    let mut terms = Vec::new();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (name.as_ref(), None),
+    };
+    let stem_tokens = tokens(stem);
+    let stem_words = stem_tokens.len();
+    // "ZoomInstaller" is also findable as one word.
+    for (a, b) in words(stem) {
+        let raw = &stem[a..b];
+        if pieces(raw).len() > 1 {
+            terms.push((fold(raw), TOKEN));
+        }
+    }
+    if stem_tokens.len() > 1 {
+        terms.push((stem_tokens.concat(), WHOLE));
+        let initials: Vec<char> = stem_tokens
+            .iter()
+            .filter_map(|t| t.chars().next())
+            .filter(|c| c.is_alphabetic())
+            .collect();
+        for len in 2..=initials.len().min(4) {
+            for w in initials.windows(len) {
+                terms.push((w.iter().collect(), ACRONYM));
+            }
+        }
+    }
+    terms.extend(stem_tokens.into_iter().map(|t| (t, TOKEN)));
+    terms.extend(ext.into_iter().flat_map(tokens).map(|t| (t, TOKEN)));
+    let parent = path.parent().map_or(&[][..], |p| p.as_os_str().as_bytes());
+    if let Some(root) = containing_root(roots, parent) {
+        let folders = tokens(&String::from_utf8_lossy(&parent[root..]));
+        terms.extend(folders.into_iter().map(|t| (t, FOLDER)));
+    }
+    (terms, stem_words)
+}
+
 impl NameIndex {
+    /// Indexes `files`' names; folders count only below the root that contains them.
     pub fn build(files: &[File], roots: &[PathBuf]) -> Self {
         let mut roots: Vec<&[u8]> = roots.iter().map(|r| r.as_os_str().as_bytes()).collect();
         roots.sort_unstable();
         let mut map: HashMap<String, Vec<(u32, u8)>> = HashMap::new();
         let mut stem_len = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
-            let i = i as u32;
-            let mut add = |t: String, kind| map.entry(t).or_default().push((i, kind));
-            let name = f.path.file_name().unwrap_or_default().to_string_lossy();
-            let (stem, ext) = match name.rsplit_once('.') {
-                Some((s, e)) if !s.is_empty() => (s, Some(e)),
-                _ => (name.as_ref(), None),
-            };
-            let stem_tokens = tokens(stem);
-            stem_len.push(stem_tokens.len().min(255) as u8);
-            for (a, b) in words(stem) {
-                let raw = &stem[a..b];
-                if pieces(raw).len() > 1 {
-                    add(fold(raw), TOKEN);
-                }
-            }
-            if stem_tokens.len() > 1 {
-                add(stem_tokens.concat(), WHOLE);
-                let initials: Vec<char> = stem_tokens
-                    .iter()
-                    .filter(|t| t.chars().next().is_some_and(char::is_alphabetic))
-                    .filter_map(|t| t.chars().next())
-                    .collect();
-                for len in 2..=initials.len().min(4) {
-                    for w in initials.windows(len) {
-                        add(w.iter().collect(), ACRONYM);
-                    }
-                }
-            }
-            for t in stem_tokens {
-                add(t, TOKEN);
-            }
-            if let Some(ext) = ext {
-                for t in tokens(ext) {
-                    add(t, TOKEN);
-                }
-            }
-            let parent = f
-                .path
-                .parent()
-                .map_or(&[][..], |p| p.as_os_str().as_bytes());
-            if let Some(root) = containing_root(&roots, parent) {
-                for t in tokens(&String::from_utf8_lossy(&parent[root..])) {
-                    add(t, FOLDER);
-                }
+            let (terms, stem_words) = file_terms(&f.path, &roots);
+            stem_len.push(stem_words.min(255) as u8);
+            for (t, kind) in terms {
+                map.entry(t).or_default().push((i as u32, kind));
             }
         }
         let mut entries: Vec<_> = map.into_iter().collect();
@@ -221,6 +234,29 @@ impl NameIndex {
         if q.is_empty() {
             return Vec::new();
         }
+        let mut scores = self.all_words_scores(&q);
+        if q.len() > 1 {
+            self.add_whole_name_matches(&q.concat(), &mut scores);
+        }
+        let mut result: Vec<(usize, f32)> = scores
+            .into_iter()
+            .filter(|&(f, _)| allowed[f as usize])
+            // Fewer extra words in the name ranks higher among equal matches.
+            .map(|(f, s)| (f as usize, s - 0.001 * f32::from(self.stem_len[f as usize])))
+            .collect();
+        result.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        result.truncate(k);
+        result
+    }
+
+    /// Scores files that match every word of `q`: the mean of each word's best match,
+    /// plus bonuses when no word matched only a folder and when the name is exactly the
+    /// query.
+    #[allow(
+        clippy::float_cmp,
+        reason = "match weights are constants; 1.0 means exact"
+    )]
+    fn all_words_scores(&self, q: &[String]) -> HashMap<u32, f32> {
         let n = q.len();
         let files = self.stem_len.len();
         let mut weights = vec![0f32; files * n];
@@ -260,27 +296,26 @@ impl NameIndex {
                 scores.insert(file, score);
             }
         }
-        if n > 1 {
-            matches.clear();
-            self.lookup(&q.concat(), true, &mut matches);
-            for &(id, w) in &matches {
-                for &(file, kind) in &self.postings[id as usize] {
-                    if kind == WHOLE {
-                        let s = w + 0.1 + if w == 1. { 0.3 } else { 0. };
-                        let e = scores.entry(file).or_default();
-                        *e = e.max(s);
-                    }
+        scores
+    }
+
+    /// `zoominstaller` typed as one word still finds `Zoom_Installer`.
+    #[allow(
+        clippy::float_cmp,
+        reason = "match weights are constants; 1.0 means exact"
+    )]
+    fn add_whole_name_matches(&self, joined: &str, scores: &mut HashMap<u32, f32>) {
+        let mut matches = Vec::new();
+        self.lookup(joined, true, &mut matches);
+        for &(id, w) in &matches {
+            for &(file, kind) in &self.postings[id as usize] {
+                if kind == WHOLE {
+                    let s = w + 0.1 + if w == 1. { 0.3 } else { 0. };
+                    let e = scores.entry(file).or_default();
+                    *e = e.max(s);
                 }
             }
         }
-        let mut result: Vec<(usize, f32)> = scores
-            .into_iter()
-            .filter(|&(f, _)| allowed[f as usize])
-            .map(|(f, s)| (f as usize, s - 0.001 * self.stem_len[f as usize] as f32))
-            .collect();
-        result.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        result.truncate(k);
-        result
     }
 }
 

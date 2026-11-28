@@ -107,7 +107,7 @@ pub fn index(
     }))?;
     let mut report = run.finish();
     snapshot::refresh(dir, &identity)?;
-    report.elapsed_ms = crate::bench::elapsed(started);
+    report.elapsed_ms = crate::elapsed_ms(started);
     Ok(report)
 }
 

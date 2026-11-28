@@ -1,3 +1,7 @@
+//! Known-item search quality: each labeled query names the file a person would want,
+//! and the score is how high each mode ranks it, plus whether the excerpt shows the
+//! labeled passage.
+
 use crate::search::{Engine, Hit, Mode, Request};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -104,58 +108,83 @@ pub fn run(dir: &Path, threads: usize, queries: &Path) -> Result<()> {
     let mut outcomes = Vec::new();
     for (mode_name, mode) in MODES {
         for label in &suite.queries {
-            let response = engine.search(&Request {
-                version: 1,
-                query: label.query.clone(),
-                mode,
-                limit: DEPTH,
-                directory: Some(root.clone()),
-                file_type: None,
-            })?;
-            let paths: Vec<_> = response
-                .results
-                .iter()
-                .map(|h| relative(h, &root))
-                .collect();
-            let position = paths.iter().position(|p| label.expected.contains(p));
-            let excerpt = position.and_then(|i| response.results[i].excerpt.clone());
-            let highlight_ok = label.highlight.as_ref().zip(position).map(|(h, _)| {
-                excerpt
-                    .as_deref()
-                    .is_some_and(|e| e.to_lowercase().contains(&h.to_lowercase()))
-            });
-            outcomes.push(Outcome {
-                mode: mode_name,
-                query: label.query.clone(),
-                kind: label.kind.clone(),
-                pending: label.pending(),
-                rank: position.map(|i| i + 1),
-                highlight_ok,
-                top3: paths.into_iter().take(3).collect(),
-                excerpt,
-            });
+            outcomes.push(outcome(&mut engine, &root, mode_name, mode, label)?);
         }
     }
-
-    let mut by_mode = BTreeMap::new();
-    for (name, _) in MODES {
-        by_mode.insert(
-            name,
-            score(outcomes.iter().filter(|o| o.mode == name && !o.pending)),
-        );
-    }
-    let mut by_kind = BTreeMap::new();
+    let by_mode: BTreeMap<_, _> = MODES
+        .iter()
+        .map(|&(name, _)| {
+            let scored = outcomes.iter().filter(|o| o.mode == name && !o.pending);
+            (name, score(scored))
+        })
+        .collect();
+    let mut kinds: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for o in outcomes.iter().filter(|o| o.mode == "hybrid" && !o.pending) {
-        by_kind
-            .entry(o.kind.clone())
-            .or_insert_with(Vec::new)
-            .push(o);
+        kinds.entry(o.kind.clone()).or_default().push(o);
     }
-    let by_kind: BTreeMap<_, _> = by_kind
+    let by_kind: BTreeMap<_, _> = kinds
         .into_iter()
         .map(|(k, v)| (k, score(v.into_iter())))
         .collect();
+    print_report(&suite, &outcomes, &by_mode, &by_kind);
+    #[allow(clippy::print_stdout)]
+    {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "suite": queries,
+                "corpus": root,
+                "depth": DEPTH,
+                "scores": by_mode,
+                "hybrid_by_kind": by_kind,
+                "outcomes": outcomes,
+            }))?
+        );
+    }
+    Ok(())
+}
 
+fn outcome(
+    engine: &mut Engine,
+    root: &Path,
+    mode_name: &'static str,
+    mode: Mode,
+    label: &Label,
+) -> Result<Outcome> {
+    let response = engine.search(&Request {
+        version: 1,
+        query: label.query.clone(),
+        mode,
+        limit: DEPTH,
+        directory: Some(root.to_path_buf()),
+        file_type: None,
+    })?;
+    let paths: Vec<_> = response.results.iter().map(|h| relative(h, root)).collect();
+    let position = paths.iter().position(|p| label.expected.contains(p));
+    let excerpt = position.and_then(|i| response.results[i].excerpt.clone());
+    let highlight_ok = label.highlight.as_ref().zip(position).map(|(h, _)| {
+        excerpt
+            .as_deref()
+            .is_some_and(|e| e.to_lowercase().contains(&h.to_lowercase()))
+    });
+    Ok(Outcome {
+        mode: mode_name,
+        query: label.query.clone(),
+        kind: label.kind.clone(),
+        pending: label.pending(),
+        rank: position.map(|i| i + 1),
+        highlight_ok,
+        top3: paths.into_iter().take(3).collect(),
+        excerpt,
+    })
+}
+
+fn print_report(
+    suite: &Suite,
+    outcomes: &[Outcome],
+    by_mode: &BTreeMap<&str, Score>,
+    by_kind: &BTreeMap<String, Score>,
+) {
     eprintln!(
         "\n{} queries ({} pending, excluded from scores)\n",
         suite.queries.len(),
@@ -165,14 +194,14 @@ pub fn run(dir: &Path, threads: usize, queries: &Path) -> Result<()> {
         "{:<10} {:>7} {:>7} {:>7} {:>11}",
         "mode", "S@1", "S@3", "MRR@10", "highlight"
     );
-    for (name, s) in &by_mode {
+    for (name, s) in by_mode {
         eprintln!(
             "{:<10} {:>7.2} {:>7.2} {:>7.2} {:>5}/{:<5}",
             name, s.success_at_1, s.success_at_3, s.mrr_at_10, s.highlight_ok, s.highlight_checked
         );
     }
     eprintln!("\nhybrid by query kind");
-    for (kind, s) in &by_kind {
+    for (kind, s) in by_kind {
         eprintln!(
             "  {:<12} n={:<3} S@1 {:.2}  S@3 {:.2}",
             kind, s.queries, s.success_at_1, s.success_at_3
@@ -202,17 +231,4 @@ pub fn run(dir: &Path, threads: usize, queries: &Path) -> Result<()> {
             o.top3.first().map_or("-", String::as_str)
         );
     }
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "suite": queries,
-            "corpus": root,
-            "depth": DEPTH,
-            "scores": by_mode,
-            "hybrid_by_kind": by_kind,
-            "outcomes": outcomes,
-        }))?
-    );
-    Ok(())
 }

@@ -1,41 +1,69 @@
+//! Answering a query: three branches ranked independently, then fused.
+//!
+//! - **name**: filename matching ([`crate::names`]); finds files you can name.
+//! - **text**: BM25 keyword search over the extracted text ([`crate::fulltext`]).
+//! - **semantic**: the query's embedding against every passage vector; finds passages
+//!   about the query even when they share no words with it.
+//!
+//! In hybrid mode the branches run in parallel and their rankings are combined with
+//! weighted reciprocal-rank fusion ([`fuse`]). Ranks, not scores, are fused because the
+//! three scores are on unrelated scales.
+
 pub use crate::snapshot::{File, Passage, Snapshot};
 use crate::{
-    bench::elapsed,
-    fulltext::{self, FullText},
-    model::Model,
+    chunk, elapsed_ms, excerpt,
+    fulltext::FullText,
+    model::{DIM, Model},
     names::words,
     store,
+    vector::{dot, dot_i8, quantize},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use clap::ValueEnum;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Write,
     path::{Path, PathBuf},
+    thread::{Scope, ScopedJoinHandle},
     time::Instant,
 };
 
+/// Which branches answer a query.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// Filenames only.
     Name,
+    /// Keywords only.
     Text,
+    /// Meaning only.
     Semantic,
+    /// All three, fused.
     #[default]
     Hybrid,
 }
+
+/// A query, as sent to the daemon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    /// Protocol version; only 1 exists.
     pub version: u32,
     pub query: String,
     pub mode: Mode,
+    /// Results to return, 1–100.
     pub limit: usize,
+    /// Only files under this absolute folder.
     pub directory: Option<PathBuf>,
+    /// Only files with this extension (lowercase, no dot).
     pub file_type: Option<String>,
 }
+
 impl Request {
+    /// Rejects requests the engine should never see; the daemon is reachable by any
+    /// local process of this user.
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported protocol version");
         ensure!(
@@ -55,23 +83,34 @@ impl Request {
         Ok(())
     }
 }
+
+/// One result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hit {
+    /// The path, lossily converted to UTF-8 for display.
     pub path: PathBuf,
+    /// The exact path bytes in hex, present only when the path is not valid UTF-8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_bytes_hex: Option<String>,
+    /// Up to 2,000 characters of the best passage; None for name-only matches.
     pub excerpt: Option<String>,
     pub excerpt_truncated: bool,
+    /// Byte range of the excerpt in the file's extracted text.
     pub start_byte: Option<usize>,
     pub end_byte: Option<usize>,
+    /// PDF pages the excerpt spans.
     pub page: Option<u32>,
     pub page_end: Option<u32>,
     pub size: u64,
     pub modified_unix_ms: u64,
     pub content_hash: String,
+    /// The last index attempt failed; the content shown is from an older version.
     pub stale: bool,
+    /// Branches that found this file: "name", "text", "semantic".
     pub matched_by: Vec<String>,
 }
+
+/// Where the time went, in milliseconds.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Timings {
     pub name_ms: f64,
@@ -80,45 +119,56 @@ pub struct Timings {
     pub vector_ms: f64,
     pub merge_ms: f64,
     pub engine_total_ms: f64,
+    /// Round trip as seen by the client, filled in by the client.
     pub client_total_ms: Option<f64>,
+    /// Time spent picking up a new index generation before searching.
     pub reload_ms: f64,
 }
+
+/// The daemon's answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
     pub version: u32,
+    /// The index generation the results come from.
     pub generation: u64,
     pub results: Vec<Hit>,
     pub timings: Timings,
 }
+
+/// A ranked file from one branch.
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    /// Index into [`Snapshot::files`].
     pub file: usize,
     pub score: f32,
+    /// Index into [`Snapshot::passages`] of the passage that matched, if any.
     pub passage: Option<usize>,
 }
+
+/// Best score first; ties by file order, so results are deterministic.
 fn order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     b.score.total_cmp(&a.score).then(a.file.cmp(&b.file))
 }
-pub fn names(s: &Snapshot, query: &str, allowed: &[bool], k: usize) -> Vec<Candidate> {
-    s.names
-        .search(query, allowed, k)
-        .into_iter()
-        .map(|(file, score)| Candidate {
-            file,
-            score,
-            passage: None,
-        })
-        .collect()
-}
+
+/// Words ignored when counting a query's content words and highlighting.
 pub const ENGLISH_STOPWORDS: &[&str] = &[
     "a", "about", "am", "an", "and", "are", "as", "at", "be", "been", "by", "did", "do", "does",
     "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "its", "me", "my", "of",
     "on", "or", "our", "should", "that", "the", "their", "this", "to", "was", "we", "were", "what",
     "when", "where", "which", "who", "why", "with", "you", "your",
 ];
+
+/// Whether `word` is in [`ENGLISH_STOPWORDS`], ignoring case.
 pub fn is_stopword(word: &str) -> bool {
     ENGLISH_STOPWORDS.contains(&word.to_lowercase().as_str())
 }
+
+/// The name branch: top `k` allowed files by filename match.
+pub fn names(s: &Snapshot, query: &str, allowed: &[bool], k: usize) -> Vec<Candidate> {
+    to_candidates(s.names.search(query, allowed, k))
+}
+
+/// The text branch: top `k` allowed files by BM25.
 pub fn text(
     ft: &FullText,
     s: &Snapshot,
@@ -129,45 +179,31 @@ pub fn text(
     if !allowed.iter().any(|&yes| yes) {
         return Ok(Vec::new());
     }
-    Ok(ft
-        .search(s, query, allowed, k)?
+    Ok(to_candidates(ft.search(s, query, allowed, k)?))
+}
+
+fn to_candidates(ranked: Vec<(usize, f32)>) -> Vec<Candidate> {
+    ranked
         .into_iter()
         .map(|(file, score)| Candidate {
             file,
             score,
             passage: None,
         })
-        .collect())
+        .collect()
 }
+
 /// Passages per scan thread; below this, one thread is faster than spawning more.
 const SCAN_SLICE: usize = 32 * 1024;
 const SCAN_THREADS: usize = 4;
+/// Files rescored exactly, per result wanted.
 const RESCORE: usize = 4;
-/// Exact top `k` files by their best passage. An int8 scan ranks every passage; the
-/// best `RESCORE × k` files are then rescored exactly over all of their passages.
+
+/// The semantic branch: exact top `k` files by their best passage. An int8 scan ranks
+/// every passage; the best `RESCORE × k` files are then rescored exactly over all of
+/// their passages, which recovers the f32 ranking at a fraction of the cost.
 pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Candidate> {
-    const DIM: usize = crate::model::DIM;
-    let codes = s.vectors.codes().as_chunks::<DIM>().0;
-    let scales = s.vectors.scales();
-    let (query, query_scale) = crate::vector::quantize(q);
-    let mut scores = vec![f32::NEG_INFINITY; s.passages.len()];
-    let slice = s.passages.len().div_ceil(SCAN_THREADS).max(SCAN_SLICE);
-    std::thread::scope(|scope| {
-        for (n, out) in scores.chunks_mut(slice).enumerate() {
-            let base = n * slice;
-            let query = &query;
-            scope.spawn(move || {
-                for (j, o) in out.iter_mut().enumerate() {
-                    let i = base + j;
-                    if allowed[s.passages[i].file] {
-                        *o = crate::vector::dot_i8(query, &codes[i]) as f32
-                            * query_scale
-                            * scales[i];
-                    }
-                }
-            });
-        }
-    });
+    let scores = scan(s, q, allowed);
     let mut best: Vec<Option<Candidate>> = vec![None; s.files.len()];
     for (i, (p, &score)) in s.passages.iter().zip(&scores).enumerate() {
         if allowed[p.file] && best[p.file].as_ref().is_none_or(|c| score > c.score) {
@@ -190,7 +226,7 @@ pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Cand
             s.passages_of(c.file)
                 .map(|i| Candidate {
                     file: c.file,
-                    score: crate::vector::dot(q, s.vector(i)),
+                    score: dot(q, s.vector(i)),
                     passage: Some(i),
                 })
                 .max_by(|a, b| a.score.total_cmp(&b.score).then(b.passage.cmp(&a.passage)))
@@ -201,6 +237,31 @@ pub fn semantic(s: &Snapshot, q: &[f32], allowed: &[bool], k: usize) -> Vec<Cand
     top.truncate(k);
     top
 }
+
+/// Approximate score of every passage (int8), in parallel; disallowed ones get -∞.
+fn scan(s: &Snapshot, q: &[f32], allowed: &[bool]) -> Vec<f32> {
+    let codes = s.vectors.codes().as_chunks::<DIM>().0;
+    let scales = s.vectors.scales();
+    let (query, query_scale) = quantize(q);
+    let mut scores = vec![f32::NEG_INFINITY; s.passages.len()];
+    let slice = s.passages.len().div_ceil(SCAN_THREADS).max(SCAN_SLICE);
+    std::thread::scope(|scope| {
+        for (n, out) in scores.chunks_mut(slice).enumerate() {
+            let base = n * slice;
+            let query = &query;
+            scope.spawn(move || {
+                for (j, o) in out.iter_mut().enumerate() {
+                    let i = base + j;
+                    if allowed[s.passages[i].file] {
+                        *o = dot_i8(query, &codes[i]) as f32 * query_scale * scales[i];
+                    }
+                }
+            });
+        }
+    });
+    scores
+}
+
 /// Relative trust in each branch's ranking for reciprocal-rank fusion, by the number
 /// of content words. Keywords decide short queries; meaning decides long ones.
 /// Tuned with `benchmarks/tune_fusion.py` and the demo-home suite (docs/SPEC.md §10).
@@ -213,7 +274,12 @@ fn weight(mode: &str, words: usize) -> f32 {
         _ => 1.,
     }
 }
+
+/// Damps the difference between adjacent ranks; smaller trusts the top ranks more.
 const RRF_K: f32 = 30.;
+
+/// Weighted reciprocal-rank fusion of named branch rankings, for a query with `words`
+/// content words. Returns the top `k` files with the branches that found each.
 pub fn fuse(
     branches: &[(&str, Vec<Candidate>)],
     words: usize,
@@ -222,11 +288,8 @@ pub fn fuse(
     let mut merged: HashMap<usize, (Candidate, Vec<String>)> = HashMap::new();
     for (mode, list) in branches {
         let mut seen = HashSet::new();
-        let mut rank = 0usize;
-        for c in list {
-            if !seen.insert(c.file) {
-                continue;
-            }
+        let unique = list.iter().filter(|c| seen.insert(c.file));
+        for (rank, c) in unique.enumerate() {
             let entry = merged.entry(c.file).or_insert_with(|| {
                 let mut x = c.clone();
                 x.score = 0.;
@@ -237,7 +300,6 @@ pub fn fuse(
             if c.passage.is_some() {
                 entry.0.passage = c.passage;
             }
-            rank += 1;
         }
     }
     let mut result: Vec<_> = merged.into_values().collect();
@@ -245,157 +307,43 @@ pub fn fuse(
     result.truncate(k);
     result
 }
-/// Distinct analyzed content terms of a query; all terms if every word is a stopword.
-pub fn query_terms(query: &str) -> Vec<String> {
-    let mut terms = fulltext::query_terms(query, false);
-    if terms.is_empty() {
-        terms = fulltext::query_terms(query, true);
-    }
-    terms.sort();
-    terms.dedup();
-    terms
-}
-fn distinct_terms(text: &str, terms: &[String]) -> usize {
-    let mut found = vec![false; terms.len()];
-    for (_, _, t) in fulltext::analyze(text) {
-        if let Ok(i) = terms.binary_search(&t) {
-            found[i] = true;
-        }
-    }
-    found.iter().filter(|&&x| x).count()
-}
-fn floor_char(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-/// Move an excerpt start to the beginning of its sentence (within 200 bytes either way).
-fn sentence_start(body: &str, start: usize, end: usize) -> usize {
-    if start == 0 {
-        return 0;
-    }
-    // "B.S.E. in" and "Dr. Liu" are not sentence ends: require a lowercase word of 3+.
-    let after_boundary = |text: &str, i: usize| {
-        let before = &text[..i];
-        if before.ends_with('\n') || before.ends_with("? ") || before.ends_with("! ") {
-            return true;
-        }
-        let Some(word) = before.strip_suffix(". ") else {
-            return false;
-        };
-        let last: Vec<char> = word
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric())
-            .collect();
-        last.len() >= 3 && last.iter().all(|c| c.is_lowercase() || c.is_numeric())
-    };
-    let lo = floor_char(body, start.saturating_sub(200));
-    let back = body[lo..start]
-        .char_indices()
-        .map(|(i, _)| lo + i)
-        .chain(std::iter::once(start))
-        .rev()
-        .find(|&i| after_boundary(body, i));
-    let hi = floor_char(body, (start + 200).min(end));
-    let found = back.or_else(|| {
-        body[start..hi]
-            .char_indices()
-            .map(|(i, _)| start + i)
-            .find(|&i| after_boundary(body, i))
-    });
-    let Some(mut i) = found else { return start };
-    while body[i..].starts_with([' ', '\t', '\n']) && i < end {
-        i += 1;
-    }
-    i
-}
-/// The passage to show: most distinct query terms, then highest semantic score,
-/// then earliest. Without passages, a window around the first term.
-pub fn excerpt_range(
-    body: &str,
-    passages: &[(usize, usize)],
-    terms: &[String],
-    semantic: &[f32],
-) -> Option<(usize, usize)> {
-    let mut best: Option<((usize, f32), (usize, usize))> = None;
-    for (j, &(a, b)) in passages.iter().enumerate() {
-        let Some(slice) = body.get(a..b) else {
-            continue;
-        };
-        let key = (
-            distinct_terms(slice, terms),
-            semantic.get(j).copied().unwrap_or(0.),
-        );
-        if best.is_none_or(|(k, _)| key.0 > k.0 || (key.0 == k.0 && key.1 > k.1)) {
-            best = Some((key, (a, b)));
-        }
-    }
-    let (a, b) = match best {
-        Some((_, range)) => range,
-        None => {
-            let (a, _, _) = fulltext::analyze(body)
-                .into_iter()
-                .find(|t| terms.binary_search(&t.2).is_ok())?;
-            (a, floor_char(body, (a + 600).min(body.len())))
-        }
-    };
-    Some((sentence_start(body, a, b), b))
-}
+
+/// Builds the result for a fused candidate. With `excerpt` (query terms and, for
+/// semantic queries, the query vector), picks the passage to show.
 fn hit(
     s: &Snapshot,
     conn: &Connection,
-    c: Candidate,
+    c: &Candidate,
     matched_by: Vec<String>,
     excerpt: Option<(&[String], Option<&[f32]>)>,
 ) -> Result<Hit> {
     let f = &s.files[c.file];
-    let range = match excerpt {
-        Some((terms, q)) => {
-            let body: Option<String> = conn
-                .prepare_cached("SELECT body FROM files WHERE id=?1")?
-                .query_row([f.id], |r| r.get(0))
-                .optional()?;
-            body.and_then(|body| {
-                let ids = s.passages_of(c.file);
-                let ranges: Vec<_> = ids
-                    .clone()
-                    .map(|i| (s.passages[i].start, s.passages[i].end))
-                    .collect();
-                let scores: Vec<f32> = match q {
-                    Some(q) => ids.map(|i| crate::vector::dot(q, s.vector(i))).collect(),
-                    None => Vec::new(),
-                };
-                excerpt_range(&body, &ranges, terms, &scores)
-                    .map(|(a, b)| (a, b, body[a..b].to_owned()))
-            })
-        }
+    let shown = match excerpt {
+        Some((terms, q)) => excerpt_of(s, conn, c.file, terms, q)?,
         None => None,
-    };
-    let page_of = |offset: usize, strict: bool| {
-        (!f.pages.is_empty()).then(|| {
-            f.pages
-                .partition_point(|&p| if strict { p < offset } else { p <= offset })
-                as u32
-        })
     };
     // Paths with arbitrary Unix bytes use a lossy display string plus reversible bytes.
     let bytes_hex = f.path.to_str().is_none().then(|| {
         store::path_bytes(&f.path)
             .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+            .fold(String::new(), |mut hex, b| {
+                let _ = write!(hex, "{b:02x}");
+                hex
+            })
     });
+    let (start, end, text) = match shown {
+        Some((a, b, text)) => (Some(a), Some(b), Some(text)),
+        None => (None, None, None),
+    };
     Ok(Hit {
         path: PathBuf::from(f.path.to_string_lossy().as_ref()),
         path_bytes_hex: bytes_hex,
-        excerpt_truncated: range.as_ref().is_some_and(|r| r.2.chars().count() > 2000),
-        excerpt: range.as_ref().map(|r| r.2.chars().take(2000).collect()),
-        start_byte: range.as_ref().map(|r| r.0),
-        end_byte: range.as_ref().map(|r| r.1),
-        page: range.as_ref().and_then(|r| page_of(r.0, false)),
-        page_end: range.as_ref().and_then(|r| page_of(r.1, true)),
+        excerpt_truncated: text.as_ref().is_some_and(|t| t.chars().count() > 2000),
+        excerpt: text.map(|t| t.chars().take(2000).collect()),
+        start_byte: start,
+        end_byte: end,
+        page: start.and_then(|a| chunk::page_of(&f.pages, a, true)),
+        page_end: end.and_then(|b| chunk::page_of(&f.pages, b, false)),
         size: f.size,
         modified_unix_ms: f.modified,
         content_hash: f.hash.clone(),
@@ -403,6 +351,35 @@ fn hit(
         matched_by,
     })
 }
+
+/// (start, end, text) of the excerpt for `file`, reading its body from the index.
+fn excerpt_of(
+    s: &Snapshot,
+    conn: &Connection,
+    file: usize,
+    terms: &[String],
+    q: Option<&[f32]>,
+) -> Result<Option<(usize, usize, String)>> {
+    let body: Option<String> = conn
+        .prepare_cached("SELECT body FROM files WHERE id=?1")?
+        .query_row([s.files[file].id], |r| r.get(0))
+        .optional()?;
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let ids = s.passages_of(file);
+    let ranges: Vec<_> = ids
+        .clone()
+        .map(|i| (s.passages[i].start, s.passages[i].end))
+        .collect();
+    let scores: Vec<f32> = match q {
+        Some(q) => ids.map(|i| dot(q, s.vector(i))).collect(),
+        None => Vec::new(),
+    };
+    Ok(excerpt::range(&body, &ranges, terms, &scores).map(|(a, b)| (a, b, body[a..b].to_owned())))
+}
+
+/// Everything a search needs, loaded once by the daemon.
 pub struct Engine {
     pub model: Model,
     pub conn: Connection,
@@ -412,7 +389,15 @@ pub struct Engine {
     text_current: bool,
     pub dir: PathBuf,
 }
+
+/// What the branches found, before fusion.
+struct Ranked<'a> {
+    branches: Vec<(&'a str, Vec<Candidate>)>,
+    query_vector: Option<Vec<f32>>,
+}
+
 impl Engine {
+    /// Loads the model, the current snapshot and the full-text index from `dir`.
     pub fn load(dir: &Path, threads: usize) -> Result<Self> {
         let model = Model::load(&dir.join("model"), threads)?;
         let conn = store::read(dir)?;
@@ -430,151 +415,137 @@ impl Engine {
             dir: dir.into(),
         })
     }
+
+    /// Answers `req` from the newest published generation.
     pub fn search(&mut self, req: &Request) -> Result<Response> {
         req.validate()?;
         let total = Instant::now();
-        let reload = Instant::now();
-        // A read transaction pins metadata, FTS, and the mapped generation consistently.
+        // A read transaction pins metadata, full text, and the mapped generation together.
         self.conn.execute_batch("BEGIN")?;
-        let outcome = (|| -> Result<Response> {
-            let generation: u64 = store::get(&self.conn, "generation")?
-                .context("missing generation")?
-                .parse()?;
-            if generation != self.snapshot.generation {
-                self.snapshot = Snapshot::open(&self.dir, &self.conn, &self.model.identity)?;
-                self.text_current = false;
-            }
-            if !self.text_current {
-                let key = crate::snapshot::key(&self.conn, &self.model.identity)?;
-                self.text_current = self.text.sync(&self.conn, &key)?;
-            }
-            let reload_ms = elapsed(reload);
-            let s = &self.snapshot;
-            let allowed = s.allowed(req);
-            let k = (req.limit * 5).max(50).min(s.files.len().max(1));
-            let model = &mut self.model;
-            let conn = &self.conn;
-            let ft = &self.text;
-            let mut timings = Timings {
-                reload_ms,
-                ..Default::default()
-            };
-            let allowed = &allowed;
-            let mut query_vector = None;
-            let branches = std::thread::scope(|scope| -> Result<Vec<(&str, Vec<Candidate>)>> {
-                let name = matches!(req.mode, Mode::Name | Mode::Hybrid).then(|| {
-                    scope.spawn(move || {
-                        let t = Instant::now();
-                        (names(s, &req.query, allowed, k), elapsed(t))
-                    })
-                });
-                let semantic_worker =
-                    matches!(req.mode, Mode::Semantic | Mode::Hybrid).then(|| {
-                        scope.spawn(move || -> Result<_> {
-                            let t = Instant::now();
-                            let q = model.query(&req.query)?;
-                            let embedding = elapsed(t);
-                            let t = Instant::now();
-                            let results = semantic(s, &q, allowed, k);
-                            Ok((results, q, embedding, elapsed(t)))
-                        })
-                    });
-                let text_worker = matches!(req.mode, Mode::Text | Mode::Hybrid).then(|| {
-                    scope.spawn(move || {
-                        let t = Instant::now();
-                        text(ft, s, &req.query, allowed, k).map(|r| (r, elapsed(t)))
-                    })
-                });
-                let mut branches = Vec::new();
-                if let Some(h) = name {
-                    let (r, t) = h
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("filename worker panicked"))?;
-                    timings.name_ms = t;
-                    branches.push(("name", r));
-                }
-                if let Some(h) = text_worker {
-                    let (r, t) = h
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("text worker panicked"))??;
-                    timings.text_ms = t;
-                    branches.push(("text", r));
-                }
-                if let Some(h) = semantic_worker {
-                    let (r, q, e, v) = h
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("semantic worker panicked"))??;
-                    timings.embedding_ms = e;
-                    timings.vector_ms = v;
-                    query_vector = Some(q);
-                    branches.push(("semantic", r));
-                }
-                Ok(branches)
-            })?;
-            let t = Instant::now();
-            let terms = query_terms(&req.query);
-            let excerpt = (req.mode != Mode::Name).then_some((&terms[..], query_vector.as_deref()));
-            let content_words = words(&req.query)
-                .filter(|&(a, b)| !is_stopword(&req.query[a..b]))
-                .count();
-            let results = fuse(&branches, content_words, req.limit)
-                .into_iter()
-                .map(|(c, m)| hit(s, conn, c, m, excerpt))
-                .collect::<Result<_>>()?;
-            timings.merge_ms = elapsed(t);
-            timings.engine_total_ms = elapsed(total);
-            Ok(Response {
-                version: 1,
-                generation: s.generation,
-                results,
-                timings,
-            })
-        })();
+        let outcome = self.search_pinned(req, total);
         let finish = self.conn.execute_batch("COMMIT");
-        match outcome {
-            Ok(r) => {
-                finish?;
-                Ok(r)
-            }
-            Err(e) => {
-                let _ = finish;
-                Err(e)
-            }
+        let response = outcome?;
+        finish?;
+        Ok(response)
+    }
+
+    fn search_pinned(&mut self, req: &Request, total: Instant) -> Result<Response> {
+        let mut timings = Timings::default();
+        let reload = Instant::now();
+        self.refresh()?;
+        timings.reload_ms = elapsed_ms(reload);
+        let s = &self.snapshot;
+        let allowed = s.allowed(req);
+        let k = (req.limit * 5).max(50).min(s.files.len().max(1));
+        let ranked = rank(
+            &mut self.model,
+            &self.text,
+            s,
+            req,
+            &allowed,
+            k,
+            &mut timings,
+        )?;
+        let merge = Instant::now();
+        let terms = excerpt::query_terms(&req.query);
+        let excerpt =
+            (req.mode != Mode::Name).then_some((&terms[..], ranked.query_vector.as_deref()));
+        let content_words = words(&req.query)
+            .filter(|&(a, b)| !is_stopword(&req.query[a..b]))
+            .count();
+        let results = fuse(&ranked.branches, content_words, req.limit)
+            .into_iter()
+            .map(|(c, m)| hit(s, &self.conn, &c, m, excerpt))
+            .collect::<Result<_>>()?;
+        timings.merge_ms = elapsed_ms(merge);
+        timings.engine_total_ms = elapsed_ms(total);
+        Ok(Response {
+            version: 1,
+            generation: s.generation,
+            results,
+            timings,
+        })
+    }
+
+    /// Picks up a newly published generation, and retries the full-text index if it
+    /// was being rewritten last time.
+    fn refresh(&mut self) -> Result<()> {
+        if store::generation(&self.conn)? != self.snapshot.generation {
+            self.snapshot = Snapshot::open(&self.dir, &self.conn, &self.model.identity)?;
+            self.text_current = false;
         }
+        if !self.text_current {
+            let key = crate::snapshot::key(&self.conn, &self.model.identity)?;
+            self.text_current = self.text.sync(&self.conn, &key)?;
+        }
+        Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn excerpts_prefer_query_terms_then_meaning_and_start_at_sentences() {
-        let body = "Intro text here. Daniel studied at Princeton. Computer science was his major. \
-                    Later he joined Stripe. He liked computer games.";
-        let passages = [(0, 46), (26, 78), (78, body.len())];
-        let terms = query_terms("computer science princeton");
-        let (a, b) = excerpt_range(body, &passages, &terms, &[]).unwrap();
-        assert_eq!(
-            &body[a..b],
-            "Daniel studied at Princeton. Computer science was his major. "
-        );
-        let (a, _) = excerpt_range(
-            body,
-            &passages,
-            &query_terms("where did he work"),
-            &[0.1, 0.2, 0.9],
-        )
-        .unwrap();
-        assert!(body[a..].starts_with("Later he joined Stripe"));
-        assert_eq!(query_terms("what is it"), ["is", "it", "what"]);
-        assert_eq!(query_terms("Résumé of my CV"), ["cv", "resum"]);
-        assert_eq!(query_terms("robots stopped"), ["robot", "stop"]);
-    }
-    #[test]
-    fn excerpt_without_passages_uses_first_term_and_respects_utf8() {
-        let body = format!("{}é Princeton résumé", "intro ".repeat(300));
-        let (a, b) = excerpt_range(&body, &[], &query_terms("resume"), &[]).unwrap();
-        assert!(body[a..b].contains("résumé"));
-        assert!(excerpt_range(&body, &[], &query_terms("absent"), &[]).is_none());
-    }
+/// Runs the branches `req.mode` asks for, in parallel, recording their timings.
+fn rank<'a>(
+    model: &'a mut Model,
+    ft: &'a FullText,
+    s: &'a Snapshot,
+    req: &'a Request,
+    allowed: &'a [bool],
+    k: usize,
+    timings: &mut Timings,
+) -> Result<Ranked<'static>> {
+    let wants = |modes: &[Mode]| modes.contains(&req.mode);
+    std::thread::scope(|scope| {
+        let name = wants(&[Mode::Name, Mode::Hybrid])
+            .then(|| timed(scope, move || Ok(names(s, &req.query, allowed, k))));
+        let text = wants(&[Mode::Text, Mode::Hybrid])
+            .then(|| timed(scope, move || text(ft, s, &req.query, allowed, k)));
+        let semantic = wants(&[Mode::Semantic, Mode::Hybrid]).then(|| {
+            scope.spawn(move || -> Result<_> {
+                let t = Instant::now();
+                let q = model.query(&req.query)?;
+                let embedding = elapsed_ms(t);
+                let t = Instant::now();
+                Ok((semantic(s, &q, allowed, k), q, embedding, elapsed_ms(t)))
+            })
+        });
+        let mut ranked = Ranked {
+            branches: Vec::new(),
+            query_vector: None,
+        };
+        if let Some(h) = name {
+            let (r, t) = join(h, "filename")?;
+            timings.name_ms = t;
+            ranked.branches.push(("name", r));
+        }
+        if let Some(h) = text {
+            let (r, t) = join(h, "text")?;
+            timings.text_ms = t;
+            ranked.branches.push(("text", r));
+        }
+        if let Some(h) = semantic {
+            let (r, q, embedding, scan) = join(h, "semantic")?;
+            timings.embedding_ms = embedding;
+            timings.vector_ms = scan;
+            ranked.query_vector = Some(q);
+            ranked.branches.push(("semantic", r));
+        }
+        Ok(ranked)
+    })
+}
+
+type Timed<T> = Result<(T, f64)>;
+
+fn timed<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope Scope<'scope, 'env>,
+    work: impl FnOnce() -> Result<T> + Send + 'scope,
+) -> ScopedJoinHandle<'scope, Timed<T>> {
+    scope.spawn(move || {
+        let t = Instant::now();
+        work().map(|r| (r, elapsed_ms(t)))
+    })
+}
+
+fn join<T>(handle: ScopedJoinHandle<'_, Result<T>>, branch: &str) -> Result<T> {
+    handle
+        .join()
+        .map_err(|_| anyhow!("{branch} worker panicked"))?
 }

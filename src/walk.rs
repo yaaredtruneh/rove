@@ -136,7 +136,7 @@ pub fn walk(root: &Path, rules: &Rules) -> impl Iterator<Item = Item> + use<> {
         .parents(true)
         .add_custom_ignore_filename(IGNORE_FILE)
         .follow_links(false)
-        .sort_by_file_path(|a, b| a.cmp(b))
+        .sort_by_file_path(Path::cmp)
         .filter_entry(move |e| {
             let name = e.file_name();
             !never

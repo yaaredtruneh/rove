@@ -1,3 +1,10 @@
+//! The embedding model: BAAI bge-small-en-v1.5, run locally with ONNX Runtime.
+//!
+//! The model files are downloaded once from a pinned revision and verified against a
+//! manifest of their BLAKE3 hashes on every load. The manifest's hash, together with
+//! [`CONFIG`], is the model's identity: an index records the identity it was built
+//! with, and refuses to mix vectors from another model or chunker.
+
 use anyhow::{Context, Result, ensure};
 use fastembed::{
     AutoDevicePolicy, InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles,
@@ -5,10 +12,15 @@ use fastembed::{
 };
 use std::{fs, path::Path, process::Command};
 
+/// The Hugging Face commit the model files are downloaded from.
 pub const REVISION: &str = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a";
+/// Dimensions of each vector.
 pub const DIM: usize = 384;
+/// Everything that changes vectors besides the files: model and revision, pooling,
+/// normalization, dimension, and chunker version with its window and overlap.
 pub const CONFIG: &str =
     "bge-small-en-v1.5:5c38ec7c405ec4b44b94cc5a9bb96e735b38267a:cls:l2:384:chunk-v1-300-40";
+/// bge's instruction for queries; passages are embedded without it.
 pub const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 const FILES: &[&str] = &[
     "onnx/model.onnx",
@@ -18,6 +30,7 @@ const FILES: &[&str] = &[
     "tokenizer_config.json",
 ];
 
+/// Downloads missing model files into `dir` (about 130 MB) and writes the manifest.
 pub fn fetch(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir.join("onnx"))?;
     for file in FILES {
@@ -64,8 +77,10 @@ pub fn fetch(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A loaded, verified model.
 pub struct Model {
     pub inner: TextEmbedding,
+    /// See the module docs.
     pub identity: String,
 }
 
@@ -78,6 +93,7 @@ pub struct Lazy {
     model: Option<Model>,
 }
 impl Lazy {
+    /// Reads only the manifest, which is enough to know the identity.
     pub fn new(dir: &Path, threads: usize) -> Result<Self> {
         let manifest = fs::read(dir.join("manifest.json"))
             .context("model unavailable; run `rove model fetch` first")?;
@@ -88,6 +104,8 @@ impl Lazy {
             model: None,
         })
     }
+
+    /// The model, loading it on first use.
     pub fn get(&mut self) -> Result<&mut Model> {
         if self.model.is_none() {
             let model = Model::load(&self.dir, self.threads)?;
@@ -97,7 +115,7 @@ impl Lazy {
             );
             self.model = Some(model);
         }
-        Ok(self.model.as_mut().unwrap())
+        self.model.as_mut().context("model not loaded")
     }
 }
 fn identity(manifest: &[u8]) -> String {
@@ -105,6 +123,8 @@ fn identity(manifest: &[u8]) -> String {
 }
 
 impl Model {
+    /// Loads the model from `dir` after checking every file against the manifest.
+    /// `threads` is ONNX Runtime's intra-op thread count.
     pub fn load(dir: &Path, threads: usize) -> Result<Self> {
         ensure!(threads > 0 && threads <= 32, "threads must be 1..32");
         tokenizers::utils::parallelism::set_parallelism(false);
@@ -141,6 +161,8 @@ impl Model {
             identity: identity(&manifest),
         })
     }
+
+    /// Embeds passages in batches of 32, checking each vector is unit length.
     pub fn documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let vectors = self.inner.embed(texts, Some(32))?;
         ensure!(vectors.len() == texts.len(), "embedding count mismatch");
@@ -157,6 +179,8 @@ impl Model {
         }
         Ok(vectors)
     }
+
+    /// Embeds a search query, with bge's query instruction.
     pub fn query(&mut self, query: &str) -> Result<Vec<f32>> {
         let text = format!("{QUERY_PREFIX}{query}");
         let tokens = self

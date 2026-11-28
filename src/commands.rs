@@ -2,10 +2,10 @@
 
 use crate::{
     daemon::{self, FileLock},
-    extract, ingest, model,
+    extract, ingest, model, progress,
     search::Request,
-    setup::{self, thousands},
-    store, tui,
+    setup, store, tui,
+    ui::thousands,
     walk::Rules,
 };
 use anyhow::{Context, Result, ensure};
@@ -151,12 +151,13 @@ pub fn index(
         && tty
     {
         let (dir, paths) = (dir.to_owned(), paths.to_owned());
-        return setup::indexing(home, estimate, move |progress| {
+        return progress::indexing(home, estimate, move |progress| {
             let _lock = lock;
             ingest::index(&dir, &paths, &mut model, progress)
         });
     }
     // SAFETY: setpriority only changes this process's scheduling priority.
+    #[allow(unsafe_code)]
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
@@ -267,7 +268,10 @@ pub fn status(dir: &Path) -> Result<()> {
         "roots": roots,
         "freshness": "Explicit indexing only; rerun rove index to detect changes.",
     });
-    println!("{}", serde_json::to_string_pretty(&status)?);
+    #[allow(clippy::print_stdout)]
+    {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    }
     Ok(())
 }
 

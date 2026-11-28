@@ -1,3 +1,5 @@
+//! The labeled demo home stays consistent with its query suite.
+
 use std::path::Path;
 
 #[test]

@@ -151,18 +151,18 @@ pub fn docx_text(xml: &str) -> Result<String> {
     let mut in_text = false;
     loop {
         match reader.read_event()? {
-            Event::Start(e) if e.local_name().as_ref() == b"t" => in_text = true,
-            Event::End(e) if e.local_name().as_ref() == b"t" => in_text = false,
-            Event::End(e) if e.local_name().as_ref() == b"p" => output.push_str("\n\n"),
-            Event::End(e) if e.local_name().as_ref() == b"tc" => output.push('\t'),
-            Event::Empty(e) if e.local_name().as_ref() == b"tab" => output.push('\t'),
-            Event::Empty(e) if matches!(e.local_name().as_ref(), b"br" | b"cr") => {
+            Event::Start(e) if e.local_name().as_ref() == "t" => in_text = true,
+            Event::End(e) if e.local_name().as_ref() == "t" => in_text = false,
+            Event::End(e) if e.local_name().as_ref() == "p" => output.push_str("\n\n"),
+            Event::End(e) if e.local_name().as_ref() == "tc" => output.push('\t'),
+            Event::Empty(e) if e.local_name().as_ref() == "tab" => output.push('\t'),
+            Event::Empty(e) if matches!(e.local_name().as_ref(), "br" | "cr") => {
                 output.push('\n');
             }
-            Event::Text(e) if in_text => output.push_str(&e.decode()?),
-            Event::CData(e) if in_text => output.push_str(&e.decode()?),
+            Event::Text(e) if in_text => output.push_str(&e.xml10_content()),
+            Event::CData(e) if in_text => output.push_str(&e.xml10_content()),
             Event::GeneralRef(e) if in_text => {
-                let name = e.decode()?;
+                let name = e.xml10_content();
                 if let Some(c) = e.resolve_char_ref()? {
                     output.push(c);
                 } else if let Some(value) = quick_xml::escape::resolve_predefined_entity(&name) {

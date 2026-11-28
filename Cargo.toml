@@ -13,10 +13,10 @@ clap = { version = "4", features = ["derive"] }
 fastembed = { version = "=7.6.1", default-features = false, features = ["ort-download-binaries-native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 pdf-extract = "0.12.1"
-zip = { version = "8", default-features = false, features = ["deflate"] }
-quick-xml = "0.39"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
 libc = "0.2"
 tempfile = "3"
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
@@ -25,6 +25,47 @@ memmap2 = "0.9"
 unicode-normalization = "0.1"
 tantivy = "0.27.0"
 ignore = "0.4"
+
+# Modeled on astral-sh/uv and astral-sh/ruff: pedantic, minus the lints they found to be
+# noise, plus a few restriction lints. Every `unsafe` needs an explicit allow and a
+# SAFETY comment; stdout carries results, so only the command layer may print to it.
+[lints.rust]
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -2 }
+assert_is_empty = "allow"
+many_single_char_names = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+collapsible_else_if = "allow"
+collapsible_if = "allow"
+implicit_hasher = "allow"
+map_unwrap_or = "allow"
+match_same_arms = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+single_match_else = "allow"
+if_not_else = "allow"
+# Rove's own limit, from clippy.toml: a function should fit on a screen.
+too_many_lines = "warn"
+dbg_macro = "warn"
+empty_drop = "warn"
+exit = "warn"
+get_unwrap = "warn"
+print_stdout = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+redundant_clone = "warn"
+undocumented_unsafe_blocks = "warn"
+use_self = "warn"
 
 [profile.release]
 lto = "thin"
