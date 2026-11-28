@@ -1,5 +1,5 @@
 use crate::{
-    model::{DIM, Model},
+    model::{DIM, Lazy},
     store,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -300,9 +300,45 @@ pub struct IndexReport {
     pub elapsed_ms: f64,
     pub generation: u64,
 }
-pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexReport> {
+/// One self-overwriting status line on stderr, only when a person is watching.
+struct Progress {
+    tty: bool,
+    last: Option<Instant>,
+}
+impl Progress {
+    fn new() -> Self {
+        use std::io::IsTerminal;
+        Self {
+            tty: std::io::stderr().is_terminal(),
+            last: None,
+        }
+    }
+    fn show(&mut self, line: impl FnOnce() -> String) {
+        if self.tty
+            && self
+                .last
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+        {
+            self.force(line());
+        }
+    }
+    fn force(&mut self, line: String) {
+        if self.tty {
+            eprint!("\r\x1b[2K{line}");
+            self.last = Some(Instant::now());
+        }
+    }
+    fn clear(&mut self) {
+        if self.tty && self.last.is_some() {
+            eprint!("\r\x1b[2K");
+        }
+    }
+}
+
+pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexReport> {
     ensure!(!roots.is_empty(), "select at least one root");
     let started = Instant::now();
+    let mut progress = Progress::new();
     let mut conn = store::open(dir)?;
     let mut report = IndexReport::default();
     let expected_generation = store::get(&conn, "generation")?.context("missing generation")?;
@@ -379,6 +415,13 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
                 continue;
             }
             report.files_seen += 1;
+            progress.show(|| {
+                format!(
+                    "Indexing: {} files checked, {} new or changed",
+                    report.files_seen,
+                    pending.len() + failed.len()
+                )
+            });
             let prepare = (|| -> Result<Option<Pending>> {
                 let meta = if supported(&path) {
                     local_metadata(&path)?
@@ -445,6 +488,7 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
                     .chars()
                     .take(100)
                     .collect::<String>();
+                let model = model.get()?;
                 let chunks = chunk(&model.inner.tokenizer, &body, &title)?;
                 let texts: Vec<_> = chunks.iter().map(|c| c.embedding_text.clone()).collect();
                 let vectors = if texts.is_empty() {
@@ -484,6 +528,7 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
                 Ok(None) => report.unchanged += 1,
                 Err(e) => {
                     let message = format!("{}: {e:#}", path.display());
+                    progress.clear();
                     eprintln!("{message}");
                     report.failures.push(message.clone());
                     failed.push((path, message));
@@ -491,6 +536,11 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
             }
         }
     }
+    progress.force(format!(
+        "Saving: {} new or changed files, {} passages",
+        pending.len(),
+        report.chunks
+    ));
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Concurrent indexers could have prepared against different snapshots. Reject instead
     // of publishing changes against a generation they did not observe.
@@ -588,6 +638,7 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Model) -> Result<IndexRe
     crate::fulltext::FullText::open_or_create(dir)?
         .apply(&reader, &before, &after, &updated, &removed)?;
     crate::snapshot::refresh(dir, &model.identity)?;
+    progress.clear();
     report.elapsed_ms = crate::bench::elapsed(started);
     Ok(report)
 }

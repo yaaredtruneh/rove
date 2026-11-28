@@ -122,9 +122,20 @@ fn run() -> Result<()> {
                 eprintln!("First run: downloading the embedding model (~130 MB)…");
                 model::fetch(&dir.join("model"))?;
             }
-            let mut model = model::Model::load(&dir.join("model"), threads)?;
+            let mut model = model::Lazy::new(&dir.join("model"), threads)?;
             let report = ingest::index(&dir, &paths, &mut model)?;
-            eprintln!("{}", serde_json::to_string_pretty(&report)?);
+            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                eprintln!(
+                    "Indexed {} files: {} new or changed, {} removed, {} failed ({} ms).",
+                    report.files_seen,
+                    report.updated,
+                    report.removed,
+                    report.failures.len(),
+                    report.elapsed_ms.round()
+                );
+            } else {
+                eprintln!("{}", serde_json::to_string_pretty(&report)?);
+            }
             ensure!(
                 report.failures.is_empty(),
                 "{} files failed; successful changes committed; prior contents retained and marked stale",

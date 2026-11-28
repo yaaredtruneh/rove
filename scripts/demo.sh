@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release --locked --quiet
+echo "Building Rove (only slow after a code change: up to ~2 minutes)…" >&2
+cargo build --release --locked
 rove() { "$(cargo metadata --format-version 1 --no-deps |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release/rove" \
   --data-dir .rove-demo --threads 4 "$@"; }
@@ -15,8 +16,7 @@ if [[ ! -f .rove-demo/model/manifest.json && -f .rove/model/manifest.json ]]; th
   mkdir -p .rove-demo && cp -R .rove/model .rove-demo/
 fi
 
-echo "Indexing testdata/demo-home…" >&2
-rove index testdata/demo-home 2>.rove-demo/index.log || { cat .rove-demo/index.log >&2; exit 1; }
+rove index testdata/demo-home
 
 if [[ "${1:-}" == "eval" ]]; then
   rove evaluate --queries testdata/demo-home.queries.json >.rove-demo/eval.json

@@ -227,6 +227,10 @@ pub fn ensure_running(dir: &Path, threads: usize) -> Result<()> {
         "nothing indexed yet. Index a folder first, e.g.\n  rove index ~/Documents"
     );
     let log = dir.join("daemon.log");
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    if tty {
+        eprint!("Starting Rove (loading the model and index)…");
+    }
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--data-dir")
         .arg(dir)
@@ -242,6 +246,9 @@ pub fn ensure_running(dir: &Path, threads: usize) -> Result<()> {
     let start = Instant::now();
     loop {
         if running(dir) {
+            if tty {
+                eprint!("\r\x1b[2K");
+            }
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {

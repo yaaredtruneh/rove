@@ -67,6 +67,42 @@ pub struct Model {
     pub inner: TextEmbedding,
     pub identity: String,
 }
+
+/// Defers the ~0.5–3 s model load until something actually needs embedding,
+/// so an index run with no changed files never pays it.
+pub struct Lazy {
+    dir: std::path::PathBuf,
+    threads: usize,
+    pub identity: String,
+    model: Option<Model>,
+}
+impl Lazy {
+    pub fn new(dir: &Path, threads: usize) -> Result<Self> {
+        let manifest = fs::read(dir.join("manifest.json"))
+            .context("model unavailable; run `rove model fetch` first")?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            threads,
+            identity: identity(&manifest),
+            model: None,
+        })
+    }
+    pub fn get(&mut self) -> Result<&mut Model> {
+        if self.model.is_none() {
+            let model = Model::load(&self.dir, self.threads)?;
+            ensure!(
+                model.identity == self.identity,
+                "model changed while loading"
+            );
+            self.model = Some(model);
+        }
+        Ok(self.model.as_mut().unwrap())
+    }
+}
+fn identity(manifest: &[u8]) -> String {
+    format!("{CONFIG}:{}", blake3::hash(manifest).to_hex())
+}
+
 impl Model {
     pub fn load(dir: &Path, threads: usize) -> Result<Self> {
         ensure!(threads > 0 && threads <= 32, "threads must be 1..32");
@@ -99,8 +135,10 @@ impl Model {
                 .with_intra_threads(threads)
                 .with_auto_device(AutoDevicePolicy::PreferCPU),
         )?;
-        let identity = format!("{CONFIG}:{}", blake3::hash(&manifest).to_hex());
-        Ok(Self { inner, identity })
+        Ok(Self {
+            inner,
+            identity: identity(&manifest),
+        })
     }
     pub fn documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let vectors = self.inner.embed(texts, Some(32))?;
