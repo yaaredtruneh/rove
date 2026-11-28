@@ -14,9 +14,9 @@ description: Takes an approved plan to a merged pull request - implement, one ve
 3. **Open the pull request.** Commit (message as `AGENTS.md` describes under Done
    means), push the branch, and run `gh pr create --fill`, ending the description with
    `cc @<owner>` (`gh repo view --json owner -q .owner.login`) so the user is notified
-   when it opens, fails or merges. If `CLAUDE.md` says pull
-   requests merge automatically, run `gh pr merge --auto --squash`, unless the pull
-   request changes the checks themselves (see Never in `AGENTS.md`); then leave it for
-   the user and say so.
-4. **Watch CI** with `gh pr checks --watch`. If it fails, fix and push, at most three
+   when it opens, fails or merges.
+4. **Merge.** If `CLAUDE.md` says pull requests merge automatically, run
+   `gh pr merge --auto --squash`, unless the pull request changes the checks themselves
+   (see Never in `AGENTS.md`); then leave it for the user and say so.
+5. **Watch CI** with `gh pr checks --watch`. If it fails, fix and push, at most three
    times; then stop and report what you tried.

@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Proves a change works by running the checks and then the program itself, and reports the evidence. Use before every commit and whenever asked whether something works.
+description: Proves a change works by running the checks and then the program itself, and reports the evidence. Use before code review, before opening a pull request, and whenever asked whether something works.
 ---
 
 # Verify
