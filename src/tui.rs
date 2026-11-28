@@ -10,7 +10,7 @@
 
 use crate::{
     daemon,
-    live::{self, Browser, Item, Live},
+    live::{self, Browser, Item, Live, Refusal},
     preview::{Document, Documents, highlight},
     search::{Hit, Mode, Request, Response, is_stopword},
     ui::{ACCENT, DIM, SELECTED, elide_front, file_name, tilde},
@@ -366,7 +366,9 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Step {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let scroll = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         let typing = matches!(
             key.code,
             KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc
@@ -385,8 +387,8 @@ impl App {
             KeyCode::Esc => self.clear(),
             KeyCode::Char('u') if ctrl => self.clear(),
             KeyCode::Char('w') if ctrl => self.delete_word(),
-            KeyCode::Up if shift => self.scroll_preview(-SCROLL_STEP),
-            KeyCode::Down if shift => self.scroll_preview(SCROLL_STEP),
+            KeyCode::Up if scroll => self.scroll_preview(-SCROLL_STEP),
+            KeyCode::Down if scroll => self.scroll_preview(SCROLL_STEP),
             KeyCode::PageUp => self.scroll_preview(-self.page()),
             KeyCode::PageDown => self.scroll_preview(self.page()),
             KeyCode::Up if self.query.is_empty() || browsing => self.history_older(),
@@ -648,14 +650,11 @@ fn draw_live_preview(f: &mut Frame, app: &App, item: &Item, area: Rect) {
             let state = if *running { "Running" } else { "Not running" };
             lines.push(Line::from(format!("Application · {state}").fg(DIM)));
             lines.push(Line::from(""));
-            let browser = Browser::from_app(&live::app_name(path));
-            let tabs: Vec<_> = browser
-                .zip(app.live.as_ref())
-                .map(|(b, live)| live.tabs(b).map(Item::title).collect())
-                .unwrap_or_default();
-            if !tabs.is_empty() {
-                lines.push(Line::from(format!("{} open tabs", tabs.len()).fg(DIM)));
-                lines.extend(tabs.into_iter().map(|t| Line::from(format!("  {t}"))));
+            if let Some(browser) = Browser::from_app(&live::app_name(path))
+                && *running
+                && let Some(live) = &app.live
+            {
+                lines.extend(open_tabs(live, browser));
                 lines.push(Line::from(""));
             }
             let action = if *running {
@@ -683,6 +682,29 @@ fn draw_live_preview(f: &mut Frame, app: &App, item: &Item, area: Rect) {
             .block(block),
         area,
     );
+}
+
+/// A running browser's tabs, or why they can't be shown.
+fn open_tabs(live: &Live, browser: Browser) -> Vec<Line<'static>> {
+    let name = browser.app();
+    let why = match live.refusal(browser) {
+        None => {
+            let tabs: Vec<_> = live.tabs(browser).map(Item::title).collect();
+            let mut lines = vec![Line::from(format!("{} open tabs", tabs.len()).fg(DIM))];
+            lines.extend(tabs.into_iter().map(|t| Line::from(format!("  {t}"))));
+            return lines;
+        }
+        Some(Refusal::Denied) => format!(
+            "Rove isn't allowed to see {name}'s tabs. To allow it, open System Settings › \
+             Privacy & Security › Automation and turn on {name} under your terminal app."
+        ),
+        Some(Refusal::NoAnswer) => format!(
+            "Waiting for {name} to list its tabs. If macOS is asking whether your terminal \
+             may control {name}, choose Allow."
+        ),
+        Some(Refusal::Failed(e)) => format!("Couldn't read {name}'s tabs: {e}"),
+    };
+    vec![Line::from(why.fg(DIM))]
 }
 
 fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1019,6 +1041,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("% · ⇧↑↓ scroll")));
 
         press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Down, KeyModifiers::ALT);
         let rows = screen(&mut app);
         assert!(!rows.iter().any(|r| r.contains("Clause 39")));
         let wheel = |kind| MouseEvent {
@@ -1083,6 +1106,36 @@ mod tests {
         assert!(
             app.live_hits.is_empty(),
             "apps belong to name and hybrid search"
+        );
+    }
+
+    #[test]
+    fn a_browser_lists_its_tabs_or_says_why_it_cant() {
+        let mut app = app();
+        typed(&mut app, "chrome");
+        app.take_search();
+        let chrome = Item::App {
+            path: "/Applications/Google Chrome.app".into(),
+            running: true,
+        };
+        let chess = Item::Tab {
+            browser: Browser::Chrome,
+            window: 1,
+            index: 1,
+            title: "Play Chess Online".into(),
+            url: "https://www.chess.com/play".into(),
+        };
+        app.set_live(Live::new(vec![chrome.clone(), chess]));
+        let rows = screen(&mut app);
+        assert!(rows.iter().any(|r| r.contains("1 open tabs")));
+        assert!(rows.iter().any(|r| r.contains("  Play Chess Online")));
+
+        let denied = [(Browser::Chrome, Refusal::Denied)].into();
+        app.set_live(Live::new(vec![chrome]).refused(denied));
+        let rows = screen(&mut app).concat();
+        assert!(
+            rows.contains("isn't allowed to see Google Chrome's tabs"),
+            "{rows}"
         );
     }
 

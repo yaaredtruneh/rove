@@ -26,14 +26,15 @@ opens when it finishes.
 
 Search lists files as you type, with a preview of the focused one: the whole document,
 opened at the passage that matched (marked in the margin), the query's words highlighted
-throughout. ↑/↓ move through results; the mouse wheel over the preview, Shift-↑/↓, or
-PgUp/PgDn scroll the document. Enter opens the file, Ctrl-O reveals it in Finder.
+throughout. ↑/↓ move through results; the mouse wheel over the preview, Shift-↑/↓ or
+Option-↑/↓, or PgUp/PgDn scroll the document. Enter opens the file, Ctrl-O reveals it in Finder.
 
 Installed apps and the open tabs of running browsers (Safari, Chrome, Arc, Brave, Edge)
 are listed above the files when they match: "saf" finds Safari, "vsc" Visual Studio
 Code, "pull req" the tab you left open. Enter opens the app or switches to the exact
 tab. Tabs are read with Apple events, so the first search asks once per browser whether
-your terminal may control it; a browser you refuse is skipped. Apps and tabs are matched
+your terminal may control it. Until you answer, or if you say no, the browser's preview
+says so; System Settings › Privacy & Security › Automation changes the answer. Apps and tabs are matched
 in the search screen only; they are never indexed, written to disk, or shown to the
 command line or agents.
 
