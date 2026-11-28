@@ -1,4 +1,54 @@
 {
+  "permissions": {
+    "allow": [
+      "Bash(scripts/check.sh:*)",
+      "Bash(scripts/equivalence.sh:*)",
+      "Bash(scripts/drive_tui.py:*)",
+      "Bash(scripts/demo.sh:*)",
+      "Bash(cargo build:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(cargo fmt:*)",
+      "Bash(cargo nextest:*)",
+      "Bash(cargo test:*)",
+      "Bash(target/release/rove:*)",
+      "Bash(sysctl vm.swapusage)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git switch:*)",
+      "Bash(git push:*)",
+      "Bash(gh pr view:*)",
+      "Bash(gh pr checks:*)",
+      "Bash(gh pr create:*)",
+      "Bash(gh run list:*)",
+      "Bash(gh run view:*)"
+    ],
+    "ask": [
+      "Edit(/REVIEW.md)",
+      "Edit(/testdata/demo-home.baseline.json)",
+      "Edit(/scripts/check.sh)",
+      "Edit(/scripts/quality_gate.py)",
+      "Edit(/scripts/hooks/**)",
+      "Edit(/clippy.toml)",
+      "Edit(/deny.toml)",
+      "Edit(/.claude/settings.json)",
+      "Edit(/.claude/hooks/**)",
+      "Edit(/.github/**)"
+    ],
+    "deny": [
+      "Bash(scripts/install.sh:*)",
+      "Bash(osascript:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git worktree remove --force:*)",
+      "Read(~/Documents/**)",
+      "Read(~/Desktop/**)",
+      "Read(~/Downloads/**)",
+      "Read(~/Pictures/**)",
+      "Read(~/Library/Application Support/Rove/**)"
+    ]
+  },
   "hooks": {
     "Stop": [
       {
@@ -6,7 +56,7 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check-on-stop.sh",
-            "timeout": 600
+            "timeout": 900
           }
         ]
       }

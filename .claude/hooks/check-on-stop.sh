@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# When an agent finishes (Claude Code or Cursor), runs the fast checks on its changes and
-# hands any failure back as its next instruction. Gives up after three failing rounds so
-# a stuck agent stops and asks the person instead.
+# When an agent finishes (Claude Code or Cursor), runs the checks and every test on its
+# changes and hands any failure back as its next instruction. Gives up after three
+# failing rounds so a stuck agent stops and asks the person instead.
 set -uo pipefail
 cd "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel)}"
 input=$(cat)
@@ -20,7 +20,7 @@ tree=$({
 } | shasum | cut -d' ' -f1)
 [[ $(cat "$state/passed" 2>/dev/null) == "$tree" ]] && allow
 
-if output=$(scripts/check.sh --fast 2>&1); then
+if output=$(scripts/check.sh 2>&1); then
   echo "$tree" >"$state/passed"
   rm -f "$state/failures"
   allow
@@ -33,7 +33,7 @@ if ((failures > 3)); then
 fi
 echo "$failures" >"$state/failures"
 
-reason="scripts/check.sh --fast failed (round $failures of 3):
+reason="scripts/check.sh failed (round $failures of 3):
 $(tail -40 <<<"$output" | sed $'s/\033\\[[0-9;]*m//g')
 
 Fix the cause, not the check. If this repository could have warned you, record the lesson

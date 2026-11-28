@@ -236,10 +236,9 @@ labeled search on the demo home folder.
 
 CI (`.github/workflows/ci.yml`) runs `scripts/check.sh --full` on Apple Silicon for every
 push and pull request, and a 200,000-file stress run weekly or on demand
-(`gh workflow run CI -f files=1000000`). Notes for coding agents are in `AGENTS.md`
-(`CLAUDE.md` imports it), review rules in `REVIEW.md`, and skills in `.claude/skills/`,
-which Claude Code and Cursor both read. When an agent stops, a hook runs the fast checks
-on its changes and hands failures back to it.
+(`gh workflow run CI -f files=1000000`). Coding agents follow `AGENTS.md` (how to work,
+in any repository) and `CLAUDE.md` (this project), with the `ship`, `verify`,
+`code-review` and `simplify` skills in `.claude/skills/`.
 
 `scripts/stress.py --files N` builds a synthetic tree of N files, hostile on purpose
 (20,000 files in one folder, 200 levels deep, odd names, binary and oversized files,
