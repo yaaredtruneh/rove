@@ -522,7 +522,7 @@ right file but shows the summary instead of the cause.
 
 | Phase | Scope | Exit criteria | Estimate |
 |---|---|---|---|
-| 1a | Apps as results; query parser with type words and filters; more text formats | App and filter queries in the demo suite pass | 1 week |
+| 1a | Apps as results; **open windows and browser tabs as results** (Chrome, Safari, Arc, Edge: titles and URLs, Enter jumps to the tab), ranked with files; app preview lists windows and tabs, browsable with arrows; query parser with type words and filters; more text formats | "flight booking" with Google Flights open → the tab, above or next to the confirmation PDF; app and filter queries in the demo suite pass | 1–2 weeks |
 | 1b | CoreML embedding and query-embedding cache (the largest remaining latency); workspace split; language registry and `Embedder` trait; embedding model comparison; streaming IPC with cancel; pipelined parallel indexer with batched commits; answer-passage reranker for questions | §2 latency targets at 1M chunks; hybrid p95 ≤ 30 ms at 171k files; model comparison report | 3–5 weeks |
 | 1c | Search signals: dates, locations, document classes, download source, Finder tags, open history | Date and "kind of document" queries in the demo suite pass | 1–2 weeks |
 | 1d | Agent interfaces: `rove read`, agent skill file, `rove mcp`; proof-of-concept tasks as evals | Two agent demos work end to end in Claude and Codex | 1 week |
