@@ -5,16 +5,17 @@ These rules apply to every project; `CLAUDE.md` adds what is specific to this on
 ## The loop
 
 1. **Plan.** For anything bigger than a small fix, agree on a plan with the user first.
-2. **Ship.** Once the plan is approved, follow the `ship` skill: implement, `verify`,
-   `code-review`, `simplify` (once), `verify` again, open a pull request.
+2. **Ship.** Once the plan is approved, follow the `ship` skill: implement and
+   `simplify`, then `verify` and `code-review` until both are clean, then open a pull
+   request.
 3. **Merge.** `CLAUDE.md` says whether pull requests merge automatically once CI passes
    or wait for the user. Each review comment starts the loop again.
 4. **Learn.** Corrections become tests, checks or lessons (below), so the next loop
    starts better.
 
 CI runs the checks on every push and pull request; nothing merges unless they pass.
-Every loop (fixing a failing check, review passes, CI fixes) runs at most three rounds;
-then stop and ask: the approach is probably wrong.
+Every loop runs at most three rounds and stops as soon as it is clean; after three, stop
+and ask: the approach is probably wrong.
 
 ## Checks
 

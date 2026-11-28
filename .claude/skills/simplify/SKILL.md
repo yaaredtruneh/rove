@@ -1,6 +1,6 @@
 ---
 name: simplify
-description: Makes a finished change smaller and plainer without changing what it does. Use once after code review, on the changed files only.
+description: Makes a finished change smaller and plainer without changing what it does. Use once after implementing and before verifying, on the changed files only.
 ---
 
 # Simplify

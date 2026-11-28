@@ -32,6 +32,9 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: macos-15
     timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
 
@@ -64,6 +67,15 @@ jobs:
 
       - name: scripts/check.sh --full
         run: ROVE_TEST_MODEL="$HOME/rove-model" scripts/check.sh --full
+
+      - name: Tell the owner it failed
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" \
+            --body "@${{ github.repository_owner }} CI failed: $RUN"
 
   stress:
     name: stress (${{ inputs.files || '200000' }} files)

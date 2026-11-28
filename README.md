@@ -238,7 +238,8 @@ CI (`.github/workflows/ci.yml`) runs `scripts/check.sh --full` on Apple Silicon 
 push and pull request, and a 200,000-file stress run weekly or on demand
 (`gh workflow run CI -f files=1000000`). Coding agents follow `AGENTS.md` (how to work,
 in any repository) and `CLAUDE.md` (this project), with the `ship`, `verify`,
-`code-review` and `simplify` skills in `.claude/skills/`.
+`code-review` and `simplify` skills in `.claude/skills/`; `docs/WORKFLOW.md` is the
+person's side of that loop.
 
 `scripts/stress.py --files N` builds a synthetic tree of N files, hostile on purpose
 (20,000 files in one folder, 200 levels deep, odd names, binary and oversized files,

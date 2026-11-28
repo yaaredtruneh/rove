@@ -16,3 +16,6 @@ assumptions. It looks for, in order:
 Each finding names a file and line, says what goes wrong and when, and is marked
 Important or Nit; at most five Nits. Problems that predate the change are marked
 pre-existing. The author fixes the Important findings and says why any were dismissed.
+
+On a later round, give the reviewer the earlier findings and review only what changed
+since, rather than starting over.
