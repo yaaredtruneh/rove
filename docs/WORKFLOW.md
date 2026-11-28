@@ -5,16 +5,17 @@ this page is for the person.
 
 ```mermaid
 flowchart TD
-    plan["1. YOU: plan with the agent (Plan mode)"] -->|approve plan| auto["2. YOU: switch to auto-accept edits"]
-    auto --> build["3. Agent: implement, then simplify once"]
-    build --> check["4. Agent: verify (scripts/check.sh + run the program) + code-review"]
-    check -->|problems: fix, max 3 rounds| check
-    check -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
+    plan["1. YOU: plan with the agent (Plan mode)"] -->|approve plan + auto-accept edits| build["2. Agent: implement with tests, then simplify once"]
+    build --> verify["3. Agent: verify (scripts/check.sh + run the program)"]
+    verify -->|fails: fix| verify
+    verify -->|passes| review["4. Agent: code-review (behavior, correctness, rules, simplicity)"]
+    review -->|findings: fix, max 3 rounds| verify
+    review -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
     pr --> ci["6. CI on macOS: format, lint, tests, evals"]
     ci -->|fails: you are notified; agent fixes, max 3| ci
     ci -->|passes| merge["7. Merged to main; you are notified"]
     pr -.->|changes the checks themselves| you["Waits for YOU to merge"]
-    check -.->|still failing after 3| ask["Agent stops and asks you"]
+    review -.->|still failing after 3| ask["Agent stops and asks you"]
     ci -.->|still failing after 3| ask
 ```
 

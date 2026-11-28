@@ -8,8 +8,9 @@ description: Takes an approved plan to a merged pull request - implement, simpli
 1. **Build.** Implement the approved plan the simplest way, then run the `simplify`
    skill once on the changed files. If the plan turns out wrong, stop and re-plan with
    the user.
-2. **Check.** Run `verify`, then `code-review`. If both are clean, go on. Otherwise fix
-   what they found and check again, at most three rounds. A clean first round is the
+2. **Check.** Run `verify`; if it fails, fix and run it again before reviewing. Once it
+   passes, run `code-review`. If the review is clean, go on; otherwise fix what it
+   found and start the next round. At most three rounds; a clean first round is the
    only round.
 3. **Open the pull request.** Commit (message as `AGENTS.md` describes under Done
    means), push the branch, and run `gh pr create --fill`, ending the description with
