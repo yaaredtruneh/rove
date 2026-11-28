@@ -520,15 +520,25 @@ reached 46 ms under memory pressure. CoreML embedding and the query-embedding ca
 (a reranker), not retrieval: "why did the robots stop reporting position" finds the
 right file but shows the summary instead of the cause.
 
-| Phase | Scope | Exit criteria | Estimate |
+Principle: get each capability working end to end first, then make it as good as
+possible; every phase ends with a demo that feels different (its "aha"), not only a
+better benchmark. Estimates are engineering effort; so far, agent-built phases have
+taken days of calendar time, and the limit is testing on real files.
+
+Done in 0c: `scripts/install.sh`; first run of `rove` asks which folders to index
+(Documents, Desktop, Downloads suggested, any path addable), downloads the model once,
+indexes with progress, and opens search; `rove setup` adds folders; `rove index` with no
+paths re-checks the chosen folders; no-change re-index skips loading the model (0.02 s).
+
+| Phase | Scope | Aha (exit demo) | Estimate |
 |---|---|---|---|
-| 1a | Apps as results; **open windows and browser tabs as results** (Chrome, Safari, Arc, Edge: titles and URLs, Enter jumps to the tab), ranked with files; app preview lists windows and tabs, browsable with arrows; query parser with type words and filters; more text formats | "flight booking" with Google Flights open → the tab, above or next to the confirmation PDF; app and filter queries in the demo suite pass | 1–2 weeks |
-| 1b | CoreML embedding and query-embedding cache (the largest remaining latency); workspace split; language registry and `Embedder` trait; embedding model comparison; streaming IPC with cancel; pipelined parallel indexer with batched commits; answer-passage reranker for questions | §2 latency targets at 1M chunks; hybrid p95 ≤ 30 ms at 171k files; model comparison report | 3–5 weeks |
-| 1c | Search signals: dates, locations, document classes, download source, Finder tags, open history | Date and "kind of document" queries in the demo suite pass | 1–2 weeks |
-| 1d | Agent interfaces: `rove read`, agent skill file, `rove mcp`; proof-of-concept tasks as evals | Two agent demos work end to end in Claude and Codex | 1 week |
-| 2 | launchd daemon; FSEvents watcher; tiered whole-home indexing; power awareness; first-run setup and settings (TUI + commands); installer (cargo-dist, curl, Homebrew) | Fresh install: names searchable in < 60 s; edits searchable within seconds | 3–4 weeks |
-| 2b | Images: thumbnails, OCR, visual search, Photos library | Image queries in a real-photo suite pass | 2–3 weeks |
-| 2c | Audio: music tags, speech transcription, sound embeddings | Audio queries in a real-audio suite pass | 2–3 weeks |
-| — | **First public release (v1): terminal + agents, with image search; audio if 2c is ready.** The launch video in `docs/DEMOS.md` must work end to end | | |
-| 3 | Mac GUI: panel, keyboard navigation, preview with highlights, categories | Daily-driver beta | 4–6 weeks |
-| 4 | Voice-specific parsing (people, dates, verbs), answers above results, more languages, network/cloud contents | — | later |
+| 1a Live | Apps as results; **open windows and browser tabs as results** (Chrome, Safari, Arc, Edge: titles and URLs; Enter jumps to the tab), ranked with files; app preview lists windows and tabs, browsable with arrows; in the terminal | "flight booking" with Google Flights open → the tab, next to the confirmation PDF; "chrome" → its windows and tabs | 1–2 weeks |
+| 1b Always fresh | launchd daemon; FSEvents watcher; names-first indexing (filenames searchable in seconds, contents fill in behind); power awareness | Save a new document, search a sentence from it a second later; whole home searchable by name in < 60 s | 1–2 weeks |
+| 1c Mac panel | SwiftUI prototype on the same daemon: global hotkey, floating panel, keyboard navigation, real previews (PDF page with the highlight, window thumbnails, tabs) | Hotkey, type, see the lease page with the clause highlighted; replaces Spotlight for a day | 1–2 weeks |
+| 1d Images | Thumbnails, OCR, visual search, Photos library; previews in the panel and in image-capable terminals (Kitty, Ghostty, WezTerm, iTerm2) | "a picture of a table" → photos of tables; "apple store receipt" → the photographed receipt | 2–3 weeks |
+| 1e Instant answers | CoreML embedding, query-embedding cache, answer-passage reranker, streaming results with cancel | Semantic results land as fast as names; "why did the robots stop reporting position" highlights the cause | 2–3 weeks |
+| 1f Signals | Dates, locations, document classes, download source, Finder tags, sender, open history; query chips | "the PDF Sam sent me last week"; "tax return 2017" | 1–2 weeks |
+| 1g Agents | `rove read`, agent skill file, `rove mcp`; read-only, granted roots, logged | Claude fills a rental application from your documents, with citations | 1 week |
+| v1 | Signed installer (cargo-dist, Homebrew, curl); settings; crash and error reporting that stays local; launch video in `docs/DEMOS.md` works end to end | A stranger installs it and finds a file in under a minute | 1–2 weeks |
+| 2 | Scale and breadth: 1M+ chunks, workspace split, language registry, embedding model comparison, audio (music tags, transcripts), daily-driver GUI polish | — | after v1 |
+| 3 | Everywhere: phone and voice, cloud contents, learning from use, answers above results | — | later |
