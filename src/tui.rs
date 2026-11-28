@@ -102,9 +102,17 @@ impl App {
     }
 }
 
+/// Why the search screen closed.
+#[derive(Debug, PartialEq)]
+pub enum Exit {
+    Quit,
+    /// The user asked for the folder screen.
+    Folders,
+}
+
 /// Interactive search: results update on every keystroke and the focused result
 /// is previewed with query terms highlighted. Talks to `rove daemon`.
-pub fn run(dir: &Path, limit: usize) -> Result<()> {
+pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
     let (jobs, job_rx) = mpsc::channel::<(u64, Request)>();
     let (done, results) = mpsc::channel::<(u64, std::result::Result<Response, String>)>();
     let worker_dir = dir.to_owned();
@@ -141,7 +149,7 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
         std::io::stdout(),
         ratatui::crossterm::event::EnableBracketedPaste
     );
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<Exit> {
         loop {
             while let Ok((seq, outcome)) = results.try_recv() {
                 if seq < app.shown_seq {
@@ -189,9 +197,10 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
                 match key.code {
                     KeyCode::Char('c') if ctrl => {
                         app.history.record(&app.query);
-                        break;
+                        return Ok(Exit::Quit);
                     }
-                    KeyCode::Esc if app.query.is_empty() => break,
+                    KeyCode::Char('s') if ctrl => return Ok(Exit::Folders),
+                    KeyCode::Esc if app.query.is_empty() => return Ok(Exit::Quit),
                     KeyCode::Esc => {
                         remember_if_useful(&mut app);
                         app.query.clear();
@@ -267,7 +276,6 @@ pub fn run(dir: &Path, limit: usize) -> Result<()> {
                 }
             }
         }
-        Ok(())
     })();
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
@@ -321,9 +329,13 @@ fn draw(f: &mut Frame, app: &mut App) {
             app.history.entries.len()
         ),
         None if app.query.is_empty() && !app.history.entries.is_empty() => {
-            "↑ history   ⇥/⇧⇥ mode   esc quit".into()
+            "↑ history   ⇥/⇧⇥ mode   ^S folders   esc quit".into()
         }
-        None => "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥/⇧⇥ mode   ^U clear   esc quit".into(),
+        None if app.query.is_empty() => "type to search   ⇥/⇧⇥ mode   ^S folders   esc quit".into(),
+        None => {
+            "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥/⇧⇥ mode   ^U clear   ^S folders   esc quit"
+                .into()
+        }
     });
     f.render_widget(Paragraph::new(hint).fg(DIM), footer);
 }

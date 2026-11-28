@@ -104,12 +104,27 @@ fn saved_roots(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+/// Search, switching to the folder screen and back on request.
+fn search_screen(dir: &std::path::Path, threads: usize, limit: usize) -> Result<()> {
+    loop {
+        daemon::ensure_running(dir, threads)?;
+        match rove::tui::run(dir, limit)? {
+            rove::tui::Exit::Quit => return Ok(()),
+            rove::tui::Exit::Folders => {
+                if !setup(dir, threads)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 /// Folder screen, then removal and indexing. Returns true if there is something to search.
 fn setup(dir: &std::path::Path, threads: usize) -> Result<bool> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?);
     let indexed = saved_roots(dir)?;
     let Some(plan) = rove::setup::choose(&home, &indexed)? else {
-        return Ok(false);
+        return Ok(!indexed.is_empty());
     };
     if !plan.remove.is_empty() {
         let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
@@ -246,8 +261,7 @@ fn run() -> Result<()> {
         Some(Cmd::Setup) => {
             store::private_dir(&dir)?;
             if setup(&dir, threads)? {
-                daemon::ensure_running(&dir, threads)?;
-                rove::tui::run(&dir, cli.limit.into())?;
+                search_screen(&dir, threads, cli.limit.into())?;
             }
         }
         Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
@@ -258,10 +272,7 @@ fn run() -> Result<()> {
                 eprintln!("Rove daemon was not running.");
             }
         }
-        Some(Cmd::Tui) => {
-            daemon::ensure_running(&dir, threads)?;
-            rove::tui::run(&dir, cli.limit.into())?;
-        }
+        Some(Cmd::Tui) => search_screen(&dir, threads, cli.limit.into())?,
         Some(Cmd::Status) => {
             let conn = store::read(&dir)?;
             let files: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
@@ -317,10 +328,10 @@ fn run() -> Result<()> {
             {
                 return Ok(());
             }
-            daemon::ensure_running(&dir, threads)?;
             let Some(query) = cli.query else {
-                return rove::tui::run(&dir, cli.limit.into());
+                return search_screen(&dir, threads, cli.limit.into());
             };
+            daemon::ensure_running(&dir, threads)?;
             let request = Request {
                 version: 1,
                 query,

@@ -19,7 +19,7 @@ with file counts; Space ticks or unticks a folder, Tab moves to a folder browser
 arrows navigate, typing filters, and Enter adds any folder. Enter on the list starts
 indexing, shown full screen with progress and time left; search opens when it finishes.
 
-Later, `rove` opens search immediately and `rove setup` reopens the folder screen to add
+Later, `rove` opens search immediately; Ctrl-S in search (or `rove setup`) reopens the folder screen to add
 folders or untick indexed ones to remove them. `rove index` re-checks the chosen folders
 (unchanged files are skipped without being read). There is no file watcher yet: run
 `rove index` to pick up edits.
