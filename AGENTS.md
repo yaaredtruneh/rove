@@ -27,7 +27,8 @@ Plan first for anything bigger than a small fix; once the plan is approved, foll
 `ship-feature` skill. Verifying means running the change, not just compiling it: query
 the demo folder with `target/release/rove --data-dir .rove-demo "…"`, or drive the search
 screen, and report what you saw. If the same check still fails after three rounds of
-fixes, stop and ask: the approach is probably wrong.
+fixes, stop and ask: the approach is probably wrong. A flaky test gets a root cause, not
+a sleep or a retry; if none is found, delete it and say why in the commit.
 
 ## This machine has 8 GB of memory
 

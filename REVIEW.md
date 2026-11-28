@@ -12,6 +12,8 @@ Style and naming are Nit at most.
 
 ## Always check
 
+- The change is the smallest that does the job: no unrelated edits, no speculative
+  options, nothing a reader must study to see why it is there.
 - New behavior has a test; search screen changes have a rendered-screen test.
 - Errors shown to people say what to do, not what failed internally.
 - A refactor's description says `scripts/equivalence.sh` passed.
