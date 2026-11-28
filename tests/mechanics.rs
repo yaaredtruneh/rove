@@ -8,7 +8,9 @@ use rove::{
     search::{self, Candidate, File, Mode, Passage, Request, Snapshot},
     store,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+mod support;
 
 fn tokenizer() -> tokenizers::Tokenizer {
     let model = tokenizers::models::wordlevel::WordLevel::builder()
@@ -221,6 +223,25 @@ fn docx_entities_paragraphs_and_tables_preserve_text() {
     assert!(text.contains("Princeton"));
     assert!(text.contains('\t'));
 }
+
+#[test]
+fn corrupted_docx_xml_is_an_error_never_a_panic() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents");
+    let xml = support::document_xml(&std::fs::read(fixtures.join("resume.docx")).unwrap());
+    let mut errors = 0;
+    for seed in 0..3000 {
+        let corrupt = support::mutate(&xml, seed);
+        let corrupt = String::from_utf8_lossy(&corrupt);
+        let outcome = std::panic::catch_unwind(|| rove::extract::docx_text(&corrupt));
+        let outcome = outcome.unwrap_or_else(|_| panic!("seed {seed} panicked"));
+        errors += usize::from(outcome.is_err());
+    }
+    assert!(
+        errors > 100,
+        "the mutations should break most documents: {errors}"
+    );
+}
+
 #[test]
 fn invalid_vectors_and_incompatible_models_rejected() {
     assert!(store::decode_vector(&[0; 4]).is_err());

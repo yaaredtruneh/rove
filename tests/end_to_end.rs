@@ -15,8 +15,12 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant, SystemTime},
 };
+
+mod support;
 
 fn command(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rove"))
@@ -197,6 +201,8 @@ fn real_model_cli_ipc_and_incremental_lifecycle() {
     unchanged_and_touched_files_are_not_reprocessed(&f);
     renames_edits_deletions_and_additions_are_picked_up(&f, generation);
     failed_files_keep_their_last_good_results(&f);
+    corrupted_documents_never_break_indexing(&f);
+    daemon_serves_many_clients_during_a_reindex(&f);
     daemon_survives_bad_requests(&f);
 }
 
@@ -303,6 +309,161 @@ fn failed_files_keep_their_last_good_results(f: &Fixture) {
     assert_eq!(orphans, 0);
     let mode = fs::metadata(&f.data).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+}
+
+/// Seeded corruptions of the PDF and DOCX fixtures, including DOCX files whose archive
+/// is intact but whose XML is not. Extraction runs in a child process, so a parser that
+/// panics or hangs costs that one file, never the run.
+fn corrupted_documents_never_break_indexing(f: &Fixture) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/documents");
+    let pdf = fs::read(fixtures.join("archive-017.pdf")).unwrap();
+    let docx = fs::read(fixtures.join("resume.docx")).unwrap();
+    let xml = support::document_xml(&docx);
+    let corrupt = f.root.join("corrupt");
+    fs::create_dir(&corrupt).unwrap();
+    let seeds = 0..20;
+    for seed in seeds.clone() {
+        let write = |name: String, bytes: Vec<u8>| fs::write(corrupt.join(name), bytes).unwrap();
+        write(format!("pdf-{seed}.pdf"), support::mutate(&pdf, seed));
+        write(format!("zip-{seed}.docx"), support::mutate(&docx, seed));
+        let xml = support::mutate(&xml, seed);
+        write(format!("xml-{seed}.docx"), support::docx_with(&docx, &xml));
+    }
+    f.index();
+    let conn = rove::store::read(&f.data).unwrap();
+    let prefix = rove::store::path_bytes(&corrupt).to_vec();
+    let indexed = conn
+        .prepare("SELECT path FROM files")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .filter(|p| p.as_ref().unwrap().starts_with(&prefix))
+        .count();
+    assert_eq!(
+        indexed,
+        seeds.count() * 3,
+        "every corrupt file is found by name"
+    );
+    assert!(!query(&f.data, "Princeton", Mode::Text).results.is_empty());
+}
+
+/// Eight clients search in every mode while the index is rebuilt underneath them; each
+/// gets an answer every time, and never an older generation than it already saw.
+fn daemon_serves_many_clients_during_a_reindex(f: &Fixture) {
+    let before = query(&f.data, "Princeton", Mode::Text).generation;
+    let done = AtomicBool::new(false);
+    let queries = ["Princeton", "world war", "birds forest", "resume", "Zephyr"];
+    let modes = [Mode::Hybrid, Mode::Name, Mode::Text, Mode::Semantic];
+    thread::scope(|scope| {
+        let clients: Vec<_> = (0..8)
+            .map(|client| {
+                let done = &done;
+                scope.spawn(move || {
+                    let mut seen = 0;
+                    let mut answered = 0;
+                    while answered < 10 || !done.load(Ordering::Relaxed) {
+                        let i = client + answered;
+                        let q = request(queries[i % queries.len()], modes[i % modes.len()], 10);
+                        let response = daemon::query(&f.data, &q).unwrap();
+                        assert!(response.generation >= seen, "went back a generation");
+                        seen = response.generation;
+                        answered += 1;
+                    }
+                    answered
+                })
+            })
+            .collect();
+        fs::write(
+            f.root.join("concurrent.txt"),
+            "Written while eight clients search",
+        )
+        .unwrap();
+        f.index();
+        done.store(true, Ordering::Relaxed);
+        for client in clients {
+            assert!(client.join().unwrap() >= 10);
+        }
+    });
+    let after = query(&f.data, "eight clients", Mode::Text);
+    assert!(after.generation > before);
+    assert!(find(&after, "concurrent.txt").is_some());
+}
+
+/// Killing `rove index` at any moment leaves the last published index whole and
+/// searchable, and the next run ends exactly where an uninterrupted one does.
+#[test]
+#[ignore = "requires explicitly prepared local model; set ROVE_TEST_MODEL"]
+fn real_model_killed_indexing_keeps_the_index_whole_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let data = |name: &str| {
+        let data = dir.path().join(name);
+        fs::create_dir(&data).unwrap();
+        model_files(&data);
+        data
+    };
+    let (killed, fresh) = (data("killed"), data("fresh"));
+    let index = |data: &Path| success(command(data, &["index", root.to_str().unwrap()]));
+    fs::write(
+        root.join("anchor.txt"),
+        "Kestrel migration notes from the coast",
+    )
+    .unwrap();
+    index(&killed);
+    let topics = [
+        "harbor tides",
+        "orchard pruning",
+        "violin repair",
+        "glacier survey",
+    ];
+    for i in 0..150 {
+        let topic = topics[i % topics.len()];
+        let body = format!("Note {i} about {topic}. ").repeat(40);
+        fs::write(root.join(format!("note-{i:03}.txt")), body).unwrap();
+    }
+    for delay in [200, 500, 900] {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_rove"))
+            .arg("--data-dir")
+            .arg(&killed)
+            .args(["--threads", "1", "index"])
+            .arg(&root)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(delay));
+        assert!(
+            run.try_wait().unwrap().is_none(),
+            "finished before {delay} ms"
+        );
+        run.kill().unwrap();
+        run.wait().unwrap();
+        let out = success(command(&killed, &["--mode", "text", "Kestrel"]));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("anchor.txt"));
+    }
+    index(&killed);
+    index(&fresh);
+    assert_eq!(contents(&killed), contents(&fresh));
+    for data in [&killed, &fresh] {
+        success(command(data, &["stop"]));
+    }
+}
+
+/// Every passage of the index: file, content hash, byte range and vector.
+fn contents(data: &Path) -> Vec<(Vec<u8>, String, i64, i64, String)> {
+    let conn = rove::store::read(data).unwrap();
+    conn.prepare(
+        "SELECT f.path, f.hash, c.start, c.end, hex(c.vector) FROM chunks c
+         JOIN files f ON c.file_id = f.id ORDER BY f.path, c.start",
+    )
+    .unwrap()
+    .query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
 }
 
 fn daemon_survives_bad_requests(f: &Fixture) {
