@@ -234,8 +234,11 @@ best single branch. Raise the baseline when search improves; never lower it to p
 (20,000 files in one folder, 200 levels deep, odd names, binary and oversized files,
 symlink loops, unreadable folders, `node_modules`), then measures the first index, a
 no-change reindex, a reindex after 1% churn, search latency, peak memory, and index size.
-On an M2 with 8 GB, 40,000 files index in 15 s, reindex in 0.5 s, and search in under
-8 ms at p95. Rove uses macOS APIs, so a large run needs a Mac server.
+On an M2 with 8 GB, 100,000 files (2,000 of them text) index in 76 s, nearly all of it
+embedding at about 30 ms per passage on two threads; a reindex with no changes takes
+2.7 s, and hybrid search 7.9 ms at p95 (name search 3.2 ms). Close other heavy work
+first: a run that pushes the Mac into swap measures the swap, not Rove. Rove uses macOS
+APIs, so a larger run needs a Mac server.
 
 ## Reproducible benchmarks
 
