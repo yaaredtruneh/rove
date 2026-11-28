@@ -5,6 +5,7 @@
 //! [`CONFIG`], is the model's identity: an index records the identity it was built
 //! with, and refuses to mix vectors from another model or chunker.
 
+use crate::chunk::Chunker;
 use anyhow::{Context, Result, ensure};
 use fastembed::{
     AutoDevicePolicy, InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles,
@@ -80,6 +81,8 @@ pub fn fetch(dir: &Path) -> Result<()> {
 /// A loaded, verified model.
 pub struct Model {
     pub inner: TextEmbedding,
+    /// Splits documents into passages with this model's tokenizer.
+    pub chunker: Chunker,
     /// See the module docs.
     pub identity: String,
 }
@@ -157,6 +160,7 @@ impl Model {
                 .with_auto_device(AutoDevicePolicy::PreferCPU),
         )?;
         Ok(Self {
+            chunker: Chunker::new(&inner.tokenizer)?,
             inner,
             identity: identity(&manifest),
         })

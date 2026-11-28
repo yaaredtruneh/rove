@@ -79,7 +79,6 @@ pub fn local_metadata(path: &Path) -> Result<fs::Metadata> {
 pub fn plain_text(bytes: Vec<u8>) -> Result<Extracted> {
     let text = String::from_utf8(bytes).context("text is not valid UTF-8")?;
     ensure!(text.len() <= MAX_TEXT, "extracted text exceeds 8 MiB");
-    ensure!(!text.trim().is_empty(), "no extractable text");
     Ok(Extracted {
         text,
         pages: Vec::new(),

@@ -175,7 +175,10 @@ fn paragraph_chunks_preserve_unicode_offsets_and_cover_every_token() {
         text: text.clone(),
         pages: vec![0, text.len() / 2],
     };
-    let chunks = rove::chunk::chunk(&t, &e, "Notes").unwrap();
+    let chunks = rove::chunk::Chunker::new(&t)
+        .unwrap()
+        .chunk(&e, "Notes")
+        .unwrap();
     assert!(chunks.len() > 3);
     assert_eq!(chunks.first().unwrap().start, 0);
     assert_eq!(chunks.last().unwrap().end, text.trim_end().len());
@@ -197,7 +200,10 @@ fn headings_split_unrelated_short_sections() {
             .into(),
         pages: vec![],
     };
-    let chunks = rove::chunk::chunk(&t, &e, "CV").unwrap();
+    let chunks = rove::chunk::Chunker::new(&t)
+        .unwrap()
+        .chunk(&e, "CV")
+        .unwrap();
     assert_eq!(chunks.len(), 2);
     assert!(!e.text[chunks[0].start..chunks[0].end].contains("Meta"));
     assert!(e.text[chunks[1].start..chunks[1].end].contains("Meta"));
@@ -268,6 +274,22 @@ fn schema_and_vector_storage_roundtrip() {
     assert_eq!(store::decode_vector(&store::vector_bytes(&v)).unwrap(), v);
     store::set(&c, "schema", "999").unwrap();
     assert!(store::open(dir.path()).is_err());
+}
+#[test]
+fn empty_text_files_are_not_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.txt");
+    std::fs::write(&empty, "  \n").unwrap();
+    assert!(
+        rove::extract::extract(&empty)
+            .unwrap()
+            .text
+            .trim()
+            .is_empty()
+    );
+    let scanned = dir.path().join("scan.pdf");
+    std::fs::write(&scanned, b"%PDF-1.7").unwrap();
+    assert!(rove::extract::extract(&scanned).is_err());
 }
 #[test]
 fn pdf_pages_and_docx_offsets_are_extractable() {

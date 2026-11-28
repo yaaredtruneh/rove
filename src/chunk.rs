@@ -37,12 +37,28 @@ pub struct Chunk {
     pub embedding_text: String,
 }
 
-/// Byte ranges of each token, ignoring the model's truncation.
-fn tokens(source: &Tokenizer, text: &str) -> Result<Vec<(usize, usize)>> {
-    let mut tokenizer = source.clone();
-    tokenizer
-        .with_truncation(None)
-        .map_err(|e| anyhow!(e.to_string()))?;
+/// The model's tokenizer without its 512-token truncation, so a whole document can be
+/// measured. Copying a tokenizer copies its vocabulary, so make one and keep it.
+pub struct Chunker(Tokenizer);
+
+impl Chunker {
+    /// An untruncated copy of `tokenizer`.
+    pub fn new(tokenizer: &Tokenizer) -> Result<Self> {
+        let mut tokenizer = tokenizer.clone();
+        tokenizer
+            .with_truncation(None)
+            .map_err(|e| anyhow!(e.to_string()))?;
+        Ok(Self(tokenizer))
+    }
+
+    /// Splits `extracted` into passages. `title` names the document in each context line.
+    pub fn chunk(&self, extracted: &Extracted, title: &str) -> Result<Vec<Chunk>> {
+        chunk(&self.0, extracted, title)
+    }
+}
+
+/// Byte ranges of each token.
+fn tokens(tokenizer: &Tokenizer, text: &str) -> Result<Vec<(usize, usize)>> {
     Ok(tokenizer
         .encode(text, false)
         .map_err(|e| anyhow!(e.to_string()))?
@@ -50,8 +66,7 @@ fn tokens(source: &Tokenizer, text: &str) -> Result<Vec<(usize, usize)>> {
         .to_vec())
 }
 
-/// Splits `extracted` into passages. `title` names the document in each context line.
-pub fn chunk(tokenizer: &Tokenizer, extracted: &Extracted, title: &str) -> Result<Vec<Chunk>> {
+fn chunk(tokenizer: &Tokenizer, extracted: &Extracted, title: &str) -> Result<Vec<Chunk>> {
     let text = &extracted.text;
     let offsets = tokens(tokenizer, text)?;
     let title: String = title.chars().take(100).collect();

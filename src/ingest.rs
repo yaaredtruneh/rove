@@ -9,7 +9,7 @@
 //! because only then is it known what still exists.
 
 use crate::{
-    chunk::{Chunk, chunk},
+    chunk::Chunk,
     extract::{self, Extracted, MAX_INPUT},
     fulltext::FullText,
     model::{DIM, Lazy},
@@ -381,8 +381,12 @@ fn indexed(conn: &Connection, path: &Path) -> Result<Option<Indexed>> {
     .transpose()
 }
 
-/// Splits `body` into passages and embeds them. The model is loaded on first use.
+/// Splits `body` into passages and embeds them. The model is loaded on first use, so
+/// a run of files without text never loads it.
 fn embed(model: &mut Lazy, body: &Extracted) -> Result<(Vec<Chunk>, Vec<Vec<f32>>)> {
+    if body.text.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let title: String = body
         .text
         .lines()
@@ -392,7 +396,7 @@ fn embed(model: &mut Lazy, body: &Extracted) -> Result<(Vec<Chunk>, Vec<Vec<f32>
         .take(100)
         .collect();
     let model = model.get()?;
-    let chunks = chunk(&model.inner.tokenizer, body, &title)?;
+    let chunks = model.chunker.chunk(body, &title)?;
     if chunks.is_empty() {
         return Ok((chunks, Vec::new()));
     }
