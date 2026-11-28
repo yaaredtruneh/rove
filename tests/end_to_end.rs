@@ -445,8 +445,22 @@ fn real_model_killed_indexing_keeps_the_index_whole_and_resumes() {
     index(&killed);
     index(&fresh);
     assert_eq!(contents(&killed), contents(&fresh));
-    for data in [&killed, &fresh] {
-        success(command(data, &["stop"]));
+    success(command(&fresh, &["stop"]));
+    daemon_exits_when_its_data_directory_is_deleted(&killed);
+}
+
+/// A daemon left behind by a deleted temporary data directory must not live forever.
+fn daemon_exits_when_its_data_directory_is_deleted(data: &Path) {
+    let socket = daemon::socket_path(data).unwrap();
+    assert!(socket.exists(), "a search started the daemon");
+    fs::remove_dir_all(data).unwrap();
+    let deleted = Instant::now();
+    while socket.exists() {
+        assert!(
+            deleted.elapsed() < Duration::from_secs(15),
+            "daemon outlived its data"
+        );
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

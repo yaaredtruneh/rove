@@ -75,7 +75,7 @@ fn tokens(s: &str) -> Vec<String> {
 }
 /// Optimal string alignment distance is at most one (one insertion, deletion,
 /// substitution, or adjacent transposition).
-fn within_one_edit(a: &[char], b: &[char]) -> bool {
+fn within_one_edit<T: PartialEq>(a: &[T], b: &[T]) -> bool {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     if long.len() - short.len() > 1 {
         return false;
@@ -214,15 +214,22 @@ impl NameIndex {
             }
         }
         if typo && qn >= 4 {
+            // Every term of a similar length is compared, so ASCII (nearly all of them)
+            // is compared as bytes, without collecting characters.
             let qc: Vec<char> = q.chars().collect();
             for len in qn - 1..=qn + 1 {
                 for &id in self.by_len.get(len).into_iter().flatten() {
                     let t = &self.vocab[id as usize];
-                    if !t.starts_with(q) && len >= 4 {
-                        let tc: Vec<char> = t.chars().collect();
-                        if within_one_edit(&qc, &tc) {
-                            out.push((id, 0.6));
-                        }
+                    if len < 4 || t.starts_with(q) {
+                        continue;
+                    }
+                    let close = if q.is_ascii() && t.is_ascii() {
+                        within_one_edit(q.as_bytes(), t.as_bytes())
+                    } else {
+                        within_one_edit(&qc, &t.chars().collect::<Vec<_>>())
+                    };
+                    if close {
+                        out.push((id, 0.6));
                     }
                 }
             }
@@ -263,9 +270,9 @@ impl NameIndex {
     )]
     fn all_words_scores(&self, q: &[String]) -> HashMap<u32, f32> {
         let n = q.len();
-        let files = self.stem_len.len();
-        let mut weights = vec![0f32; files * n];
-        let mut touched = Vec::new();
+        // Each candidate's best weight per query word. Only files matching the first
+        // word are candidates, so the cost follows the matches, not the index size.
+        let mut weights: HashMap<u32, [f32; MAX_QUERY_WORDS]> = HashMap::new();
         let mut matches = Vec::new();
         for (i, word) in q.iter().enumerate() {
             matches.clear();
@@ -279,17 +286,20 @@ impl NameIndex {
                         FOLDER if w > 0.6 => w * 0.4,
                         _ => continue,
                     };
-                    let slot = &mut weights[file as usize * n + i];
-                    if *slot == 0. && i == 0 {
-                        touched.push(file);
-                    }
-                    *slot = slot.max(w);
+                    let slot = if i == 0 {
+                        weights.entry(file).or_default()
+                    } else if let Some(slot) = weights.get_mut(&file) {
+                        slot
+                    } else {
+                        continue;
+                    };
+                    slot[i] = slot[i].max(w);
                 }
             }
         }
         let mut scores: HashMap<u32, f32> = HashMap::new();
-        for file in touched {
-            let w = &weights[file as usize * n..(file as usize + 1) * n];
+        for (file, w) in weights {
+            let w = &w[..n];
             if w.iter().all(|&x| x > 0.) {
                 let mut score = w.iter().sum::<f32>() / n as f32;
                 if w.iter().all(|&x| x > 0.4) {

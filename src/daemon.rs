@@ -41,6 +41,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a daemon checks that it can still be reached.
+const ORPHAN_CHECK: Duration = Duration::from_secs(5);
 
 /// The daemon's reply: exactly one of the two is set.
 #[derive(Serialize, Deserialize)]
@@ -158,6 +160,7 @@ pub fn serve(dir: &Path, threads: usize) -> Result<()> {
         engine.snapshot.generation,
         crate::elapsed_ms(load)
     );
+    watch_for_orphaning(dir.to_owned(), socket);
     // One request at a time bounds inference concurrency; each query's branches still
     // run in parallel, and the OS queues waiting connections.
     for incoming in listener.incoming() {
@@ -167,6 +170,21 @@ pub fn serve(dir: &Path, threads: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Exits once the data directory or the socket is gone: nothing can reach the daemon
+/// then, and it would hold its memory forever. Temporary data directories (tests,
+/// benchmarks, `scripts/stress.py`) are deleted without `rove stop`.
+fn watch_for_orphaning(dir: PathBuf, socket: PathBuf) {
+    std::thread::spawn(move || {
+        while dir.is_dir() && socket.exists() {
+            std::thread::sleep(ORPHAN_CHECK);
+        }
+        eprintln!("data directory or socket removed; exiting");
+        let _ = fs::remove_file(&socket);
+        #[allow(clippy::exit, reason = "the main thread is blocked in accept")]
+        std::process::exit(0);
+    });
 }
 
 /// Reads one request from `stream` and writes the envelope back. Errors go to the
