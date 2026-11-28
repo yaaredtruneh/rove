@@ -6,7 +6,7 @@
 use crate::{
     ingest::Status,
     tui::{ACCENT, DIM, MARK, elide_front, tilde},
-    walk::{self, Rules},
+    walk::{self, IgnoreFiles, Rules, Skip},
 };
 use anyhow::Result;
 use ratatui::{
@@ -46,12 +46,15 @@ pub struct Plan {
     pub changed: bool,
 }
 
-/// Ticked roots and excluded folders. The nearest ticked or excluded ancestor (or the
-/// folder itself) decides whether a folder is searched.
+/// Ticked roots and excluded folders. The nearest ticked, excluded or skipped-by-default
+/// ancestor (or the folder itself) decides whether a folder is searched.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Selection {
     roots: BTreeSet<PathBuf>,
     excludes: BTreeSet<PathBuf>,
+    /// Skipped by default (build folders, bundles, `.roveignore`); ticking one makes it
+    /// a root of its own.
+    blocked: BTreeSet<PathBuf>,
 }
 
 impl Selection {
@@ -59,7 +62,7 @@ impl Selection {
         path.ancestors().find_map(|a| {
             if self.roots.contains(a) {
                 Some(true)
-            } else if self.excludes.contains(a) {
+            } else if self.excludes.contains(a) || self.blocked.contains(a) {
                 Some(false)
             } else {
                 None
@@ -104,7 +107,7 @@ impl Selection {
             }
         }
         for r in self.roots.clone() {
-            if parent(self, &r) == Some(true) {
+            if parent(self, &r) == Some(true) && !self.blocked.contains(&r) {
                 self.roots.remove(&r);
             }
         }
@@ -118,7 +121,7 @@ fn subfolders(dir: &Path, rules: &Rules) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter(|e| !walk::skipped(&e.file_name()) && !rules.excludes(&e.path()))
+        .filter(|e| !walk::hidden(&e.file_name()) && !rules.excludes(&e.path()))
         .map(|e| e.path())
         .collect();
     children.sort_by_key(|p| name(p).to_lowercase());
@@ -198,6 +201,8 @@ struct App {
     selection: Selection,
     top: Vec<PathBuf>,
     children: HashMap<PathBuf, Vec<PathBuf>>,
+    ignores: IgnoreFiles,
+    skips: HashMap<PathBuf, Skip>,
     expanded: HashSet<PathBuf>,
     list: ListState,
     counter: Counter,
@@ -215,6 +220,7 @@ impl App {
         let indexed = Selection {
             roots: roots.iter().cloned().collect(),
             excludes: excludes.iter().cloned().collect(),
+            blocked: BTreeSet::new(),
         };
         let mut selection = indexed.clone();
         if roots.is_empty() {
@@ -238,7 +244,7 @@ impl App {
         }
         let mut list = ListState::default();
         list.select(Some(0));
-        Self {
+        let mut app = Self {
             home: home.to_owned(),
             counter: Counter::new(rules.clone()),
             rules,
@@ -246,17 +252,35 @@ impl App {
             selection,
             top,
             children: HashMap::new(),
+            ignores: IgnoreFiles::default(),
+            skips: HashMap::new(),
             expanded,
             list,
             note: None,
+        };
+        // Known before any toggle, so a skipped folder the user ticked stays a root.
+        for root in roots {
+            app.note_skip(root);
         }
+        app
     }
 
     fn children(&mut self, dir: &Path) -> &[PathBuf] {
-        let rules = &self.rules;
-        self.children
-            .entry(dir.to_owned())
-            .or_insert_with(|| subfolders(dir, rules))
+        if !self.children.contains_key(dir) {
+            let list = subfolders(dir, &self.rules);
+            for child in &list {
+                self.note_skip(child);
+            }
+            self.children.insert(dir.to_owned(), list);
+        }
+        &self.children[dir]
+    }
+
+    fn note_skip(&mut self, dir: &Path) {
+        if let Some(skip) = self.ignores.skip(dir) {
+            self.skips.insert(dir.to_owned(), skip);
+            self.selection.blocked.insert(dir.to_owned());
+        }
     }
 
     /// Visible rows as (folder, depth), depth-first.
@@ -298,7 +322,8 @@ impl App {
                 .cloned()
                 .collect(),
             excludes: self.selection.excludes.iter().cloned().collect(),
-            changed: self.selection != self.indexed,
+            changed: self.selection.roots != self.indexed.roots
+                || self.selection.excludes != self.indexed.excludes,
             roots,
             add,
             estimate,
@@ -428,12 +453,13 @@ fn draw(f: &mut Frame, app: &mut App) {
         "Folders",
         vec![
             Line::from(
-                "Tick the folders Rove should search. Untick a folder inside a ticked one to leave it out.",
+                "Tick the folders Rove should search. Untick a folder inside a ticked one to leave it out (✗).",
             ),
             Line::from(
-                "Always skipped: hidden and .gitignore'd files, app bundles, ~/Library. Nothing leaves this Mac."
+                "Grey ✗: skipped by default (build folders, app bundles, .roveignore). Tick to search anyway."
                     .fg(DIM),
             ),
+            Line::from("Hidden files and ~/Library are never searched. Nothing leaves this Mac.".fg(DIM)),
         ],
     );
     draw_tree(f, app, body);
@@ -453,8 +479,9 @@ fn draw(f: &mut Frame, app: &mut App) {
         .map(|c| c.0)
         .sum();
     let mut parts = vec![Span::raw(format!(
-        " {} folders · about {} files",
+        " {} folder{} · about {} files",
         plan.roots.len(),
+        if plan.roots.len() == 1 { "" } else { "s" },
         thousands(total.saturating_sub(excluded))
     ))];
     if !plan.excludes.is_empty() {
@@ -492,10 +519,15 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|(path, depth)| {
             let s = &app.selection;
+            let skip = app.skips.get(path).filter(|_| !s.included(path));
             let (mark, mark_style) = if s.partial(path) {
                 ("–", Style::new().fg(ACCENT))
             } else if s.included(path) {
                 ("✓", Style::new().fg(ACCENT).bold())
+            } else if s.excludes.contains(path) {
+                ("✗", Style::new().fg(MARK).bold())
+            } else if skip.is_some() {
+                ("✗", Style::new().fg(DIM))
             } else {
                 (" ", Style::new())
             };
@@ -521,11 +553,11 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
                 (true, _, false, _) => "new".fg(ACCENT).bold(),
                 (_, true, _, _) => "left out".fg(MARK),
                 (false, _, true, false) => "remove".fg(REMOVE).bold(),
-                _ => "".into(),
+                _ => skip.map_or("".into(), |k| k.reason().fg(DIM)),
             };
             let count = count_label(app.counter.counts.get(path));
             let indent = "  ".repeat(*depth);
-            let fixed = indent.chars().count() + 2 + 4 + 14 + 2 + 10;
+            let fixed = indent.chars().count() + 2 + 4 + 14 + 2 + 12;
             let width = inner_width.saturating_sub(fixed).max(8);
             let label = elide_front(&label, width);
             let name_style = if s.included(path) {
@@ -796,6 +828,79 @@ mod tests {
         assert_eq!(plan.add, [home.join("Home")]);
         assert_eq!(plan.remove, [old]);
         assert_eq!(plan.excludes, [home.join("Home/Rove")]);
+    }
+
+    #[test]
+    fn skipped_folders_show_as_left_out_and_ticking_one_searches_it() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for d in ["Code/app/node_modules", "Code/app/data", "Code/app/src"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::write(home.join("Code/app/.roveignore"), "data/\n").unwrap();
+        let mut app = App::new(&home, Rules::default(), &[home.join("Code")], &[]);
+        app.expanded
+            .extend([home.join("Code"), home.join("Code/app")]);
+        app.rows();
+        let (modules, data) = (
+            home.join("Code/app/node_modules"),
+            home.join("Code/app/data"),
+        );
+        assert_eq!(app.skips.get(&modules), Some(&Skip::Build));
+        assert_eq!(app.skips.get(&data), Some(&Skip::Ignored));
+        assert!(!app.selection.included(&modules));
+        assert!(app.selection.included(&home.join("Code/app/src")));
+
+        select(&mut app, &modules);
+        press(&mut app, KeyCode::Char(' '));
+        select(&mut app, &home.join("Code/app/src"));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.plan().roots, [home.join("Code"), modules.clone()]);
+        assert_eq!(app.plan().excludes, [home.join("Code/app/src")]);
+
+        let mut reopened = App::new(&home, Rules::default(), &app.plan().roots, &[]);
+        reopened
+            .expanded
+            .extend([home.join("Code"), home.join("Code/app")]);
+        select(&mut reopened, &data);
+        press(&mut reopened, KeyCode::Char(' '));
+        assert_eq!(reopened.plan().roots, [home.join("Code"), data, modules]);
+    }
+
+    #[test]
+    fn the_tree_marks_left_out_and_skipped_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for d in ["Code/node_modules", "Code/Private", "Code/src"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let mut app = App::new(
+            &home,
+            Rules::default(),
+            &[home.join("Code")],
+            &[home.join("Code/Private")],
+        );
+        app.expanded.insert(home.join("Code"));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 16)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let screen: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(110)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect();
+        if std::env::var_os("ROVE_SHOW").is_some() {
+            println!("{}", screen.join("\n"));
+        }
+        let row = |name: &str| screen.iter().find(|l| l.contains(name)).unwrap().clone();
+        assert!(
+            row("node_modules").contains("[✗]") && row("node_modules").contains("build folder")
+        );
+        assert!(row("Private").contains("[✗]") && row("Private").contains("left out"));
+        assert!(row("src").contains("[✓]"));
+        assert!(row("Code").contains("[–]"));
     }
 
     #[test]

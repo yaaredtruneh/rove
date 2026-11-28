@@ -188,8 +188,10 @@ Tiers make a large disk feel instantly searchable:
   and other risky parsers; in-process for plain text) → chunk → embed (batched) → commit.
 - **Commits**: small batches, each publishing a new generation. Results improve while indexing.
 - **Watcher**: FSEvents with a persisted last event ID, so a restart catches up without rescanning.
-- **Exclusions**: hidden dirs, `.git`, `node_modules`, `target`, build caches, the data dir,
-  plus user rules. Source code is indexed by name by default; contents are opt-in per root.
+- **Exclusions**: hidden entries, `~/Library` and the data dir are never indexed. Build
+  and dependency folders, bundles and `.roveignore` matches (gitignore syntax, per
+  folder) are skipped by default and shown greyed in setup; ticking one overrides it.
+  Git's ignore files are not read: "not committed" is not "not worth searching". Source code is indexed by name by default; contents are opt-in per root.
 - **Edits**: a changed file is re-extracted and re-chunked in full (milliseconds). Each
   new chunk's text is hashed and looked up in the embedding cache; matches reuse their
   vector, and only new hashes are embedded. Old chunk rows are deleted and new rows

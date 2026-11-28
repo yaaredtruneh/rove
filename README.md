@@ -17,9 +17,12 @@ rove                   # first run: choose folders, download the model once, ind
 The first run opens the folder screen: a tree of your home folder with a file count on
 each folder. Space ticks a folder (everything inside is searched); unticking a folder
 inside a ticked one leaves it out, so you can search `~/Home` but not `~/Home/Rove`.
-Arrows open and close folders. Hidden files, anything a `.gitignore` ignores, app
-bundles, and `~/Library` are always skipped. Enter starts indexing, shown full screen
-with progress and time left; search opens when it finishes.
+Arrows open and close folders. Build and dependency folders (`node_modules`, `target`,
+…), app bundles, and anything a `.roveignore` file matches show a grey ✗: skipped unless
+you tick them. A `.roveignore` uses `.gitignore` syntax and applies to its folder and
+below; git's own ignore files are not read. Hidden files and `~/Library` are never
+searched. Enter starts indexing, shown full screen with progress and time left; search
+opens when it finishes.
 
 Later, `rove` opens search immediately; Ctrl-S in search (or `rove setup`) reopens the
 folder screen. `rove index` re-checks the chosen folders (unchanged files are skipped
@@ -132,8 +135,10 @@ or invents passage text. Column ordering and paragraph quality depend on extract
 These defaults need evaluation on representative selected documents, not just fixtures.
 
 `index PATH...` explicitly traverses only those roots, without following discovered
-symlinks. Hidden files/directories, `.git`, `node_modules`, `target`, and the active data
-directory are excluded. Root arguments are canonicalized: explicitly selecting a root
+symlinks. Hidden files/directories, build and dependency folders, bundles, `.roveignore`
+matches, folders left out in setup, `~/Library`, and the active data directory are
+excluded; a chosen root is always walked even if one of these rules would skip it, except
+the data directory. Root arguments are canonicalized: explicitly selecting a root
 symlink selects its resolved directory. A file whose size and modification time are
 unchanged is skipped without being read. Otherwise it is read once and hashed; identical
 content only updates the recorded modification time. Plain-text formats are decoded in

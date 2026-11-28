@@ -1,0 +1,5 @@
+# Folders Rove skips when indexing this repo. Same syntax as .gitignore.
+/benchmarks/data/
+/benchmarks/results/
+/.rove/
+/.rove-demo/
