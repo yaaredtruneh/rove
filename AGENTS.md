@@ -6,17 +6,15 @@ These rules apply to every project; `CLAUDE.md` adds what is specific to this on
 
 1. **Plan.** For anything bigger than a small fix, agree on a plan with the user first.
 2. **Ship.** Once the plan is approved, follow the `ship` skill: implement, `verify`,
-   `code-review` (at most two passes), `simplify` (once), `verify` again, open a draft
-   pull request.
+   `code-review`, `simplify` (once), `verify` again, open a pull request.
 3. **Merge.** `CLAUDE.md` says whether pull requests merge automatically once CI passes
    or wait for the user. Each review comment starts the loop again.
 4. **Learn.** Corrections become tests, checks or lessons (below), so the next loop
    starts better.
 
-Verification is enforced, not requested: a hook runs `scripts/check.sh` whenever an
-agent stops and hands failures back, and CI runs it on every pull request. If the same
-check still fails after three rounds of fixes, stop and ask: the approach is probably
-wrong.
+CI runs the checks on every push and pull request; nothing merges unless they pass.
+Every loop (fixing a failing check, review passes, CI fixes) runs at most three rounds;
+then stop and ask: the approach is probably wrong.
 
 ## Checks
 
@@ -35,12 +33,12 @@ good: format, lint, type check, then tests, cheapest first. `--fast` skips the t
 
 ## Never
 
-- Weaken a check to make a change pass (a test, a baseline, a lint, a hook) without
+- Weaken a check to make a change pass (a test, a baseline, a lint) without
   saying so.
 - Fix a flaky test with a sleep or a retry; find the cause, or delete it and say why.
 - Force-push, merge before CI passes, or use forced cleanups.
 - Let a pull request that changes the checks themselves (CI, `scripts/check.sh`,
-  baselines, `AGENTS.md`, `CLAUDE.md`, skills, hooks) merge without the user.
+  baselines, `AGENTS.md`, `CLAUDE.md`, skills) merge without the user.
 
 ## Code
 
@@ -60,6 +58,6 @@ good: format, lint, type check, then tests, cheapest first. `--fast` skips the t
 
 When the user corrects you, or a check or review catches something this repository
 could have warned you about, fix it at the strongest level that fits, in the same
-commit: a test or lint, else a hook, else one line under Lessons in `CLAUDE.md` or in
+commit: a test or lint, else one line under Lessons in `CLAUDE.md` or in
 the skill that was wrong. Tell the user what you recorded. Delete lessons a check now
 enforces.

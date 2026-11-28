@@ -8,7 +8,7 @@ description: Takes an approved plan to a pull request - implement, verify, revie
 1. Implement the approved plan. If the plan turns out wrong, stop and re-plan with the
    user.
 2. Run the `verify` skill; fix failures.
-3. Run the `code-review` skill; fix what it finds. At most two passes.
+3. Run the `code-review` skill; fix what it finds and verify again. At most three passes.
 4. Run the `simplify` skill once.
 5. Run the `verify` skill again.
 6. Commit (message as `AGENTS.md` describes under Done means), push the branch, and open
