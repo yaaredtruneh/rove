@@ -1,5 +1,7 @@
-//! Interactive search: results update on every keystroke, and the focused result is
-//! previewed with the query's words highlighted.
+//! Interactive search: results update on every keystroke, and the focused result's
+//! whole document is previewed, opened at the passage that matched, with the query's
+//! words highlighted. ↑/↓ move through results; the wheel, ⇧↑/⇧↓ and PgUp/PgDn scroll
+//! the preview.
 //!
 //! Queries go to the daemon from a worker thread, so typing never waits for a search.
 //! Each query carries a sequence number; a response older than the one on screen is
@@ -7,16 +9,18 @@
 
 use crate::{
     daemon,
+    preview::{Document, Documents, highlight},
     search::{Hit, Mode, Request, Response, is_stopword},
-    ui::{ACCENT, DIM, MARK, SELECTED, elide_front, file_name, tilde},
+    ui::{ACCENT, DIM, SELECTED, elide_front, file_name, tilde},
 };
 use anyhow::Result;
 use ratatui::{
     Frame,
     crossterm::{
         event::{
-            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
-            KeyEventKind, KeyModifiers,
+            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+            EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+            MouseEventKind,
         },
         execute,
     },
@@ -37,6 +41,8 @@ use std::{
 const HISTORY_LIMIT: usize = 500;
 /// Redraw cadence while idle; also bounds how late a finished search appears.
 const FRAME: Duration = Duration::from_millis(16);
+/// Rows per wheel notch or ⇧↑/⇧↓.
+const SCROLL_STEP: isize = 3;
 
 /// Why the search screen closed.
 #[derive(Debug, PartialEq)]
@@ -49,16 +55,18 @@ pub enum Exit {
 /// Runs interactive search until the user quits or asks for the folder screen.
 pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
     let searcher = Searcher::spawn(dir.to_owned());
+    let mut documents = Documents::new(dir);
     let mut app = App::new(History::load(dir.join("history")), limit);
     let mut terminal = ratatui::init();
     // Dictation tools and the clipboard paste whole phrases; take them as one edit so
     // an embedded newline is never read as Enter.
-    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let _ = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let outcome = (|| -> Result<Exit> {
         loop {
             while let Ok((seq, response)) = searcher.results.try_recv() {
                 app.receive(seq, response);
             }
+            app.sync_document(|hit| documents.text(hit));
             terminal.draw(|f| draw(f, &mut app))?;
             if !event::poll(FRAME)? {
                 continue;
@@ -69,6 +77,10 @@ pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
                     Step::Stay
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.key(key),
+                Event::Mouse(mouse) => {
+                    app.mouse(mouse);
+                    Step::Stay
+                }
                 _ => Step::Stay,
             };
             match step {
@@ -82,7 +94,7 @@ pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
             }
         }
     })();
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     outcome
 }
@@ -196,6 +208,11 @@ struct App {
     latency_ms: Option<f64>,
     status: Option<String>,
     error: Option<String>,
+    /// The focused result's text, and which result and passage it was loaded for.
+    document: Option<Document>,
+    document_for: Option<(PathBuf, Option<usize>)>,
+    /// Where the document was last drawn, for the wheel and page keys.
+    preview_area: Rect,
 }
 
 impl App {
@@ -214,6 +231,50 @@ impl App {
             latency_ms: None,
             status: None,
             error: None,
+            document: None,
+            document_for: None,
+            preview_area: Rect::default(),
+        }
+    }
+
+    /// Loads the focused result's text when the focus or its passage changed.
+    fn sync_document(&mut self, load: impl FnOnce(&Hit) -> Option<String>) {
+        let wanted = self.selected().map(|h| (h.path.clone(), h.start_byte));
+        if wanted == self.document_for {
+            return;
+        }
+        self.document = self
+            .selected()
+            .and_then(|hit| load(hit).map(|text| Document::new(hit, text)));
+        self.document_for = wanted;
+    }
+
+    fn scroll_preview(&mut self, delta: isize) {
+        let height = usize::from(self.preview_area.height);
+        if let Some(doc) = &mut self.document {
+            doc.scroll(delta, height);
+        }
+    }
+
+    fn page(&self) -> isize {
+        isize::from(
+            self.preview_area
+                .height
+                .saturating_sub(2)
+                .max(1)
+                .cast_signed(),
+        )
+    }
+
+    /// The wheel scrolls the preview when over it, and moves through results elsewhere.
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let over_preview = self.preview_area.x <= mouse.column;
+        match mouse.kind {
+            MouseEventKind::ScrollDown if over_preview => self.scroll_preview(SCROLL_STEP),
+            MouseEventKind::ScrollUp if over_preview => self.scroll_preview(-SCROLL_STEP),
+            MouseEventKind::ScrollDown => self.list.select_next(),
+            MouseEventKind::ScrollUp => self.list.select_previous(),
+            _ => {}
         }
     }
 
@@ -258,6 +319,7 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Step {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let typing = matches!(
             key.code,
             KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Esc
@@ -276,6 +338,10 @@ impl App {
             KeyCode::Esc => self.clear(),
             KeyCode::Char('u') if ctrl => self.clear(),
             KeyCode::Char('w') if ctrl => self.delete_word(),
+            KeyCode::Up if shift => self.scroll_preview(-SCROLL_STEP),
+            KeyCode::Down if shift => self.scroll_preview(SCROLL_STEP),
+            KeyCode::PageUp => self.scroll_preview(-self.page()),
+            KeyCode::PageDown => self.scroll_preview(self.page()),
             KeyCode::Up if self.query.is_empty() || browsing => self.history_older(),
             KeyCode::Down if browsing => self.history_newer(),
             KeyCode::Right if browsing => self.browsing = None,
@@ -406,8 +472,8 @@ fn hint(app: &App) -> String {
             "↑ history   ⇥/⇧⇥ mode   ^S folders   esc quit".into()
         }
         None if app.query.is_empty() => "type to search   ⇥/⇧⇥ mode   ^S folders   esc quit".into(),
-        None => "↑↓ move   ⏎ open   ^O reveal in Finder   ⇥/⇧⇥ mode   ^U clear   ^S folders   \
-                 esc quit"
+        None => "↑↓ move   ⏎ open   ^O reveal   ⇧↑↓ scroll preview   ⇥ mode   ^U clear   \
+                 ^S folders   esc quit"
             .into(),
     }
 }
@@ -483,29 +549,46 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(list, area, &mut app.list);
 }
 
-fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered()
+fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM));
-    let Some(hit) = app.selected() else {
+    let Some(hit) = app.selected().cloned() else {
         f.render_widget(block, area);
         return;
     };
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut lines = vec![
+    let header = vec![
         Line::from(file_name(&hit.path).bold().fg(ACCENT)),
         Line::from(tilde(&hit.path, home.as_deref()).fg(DIM)),
-        Line::from(details(hit).fg(DIM)),
-        Line::from(""),
+        Line::from(details(&hit).fg(DIM)),
     ];
-    match &hit.excerpt {
-        Some(excerpt) => lines.extend(excerpt_lines(excerpt, hit.excerpt_truncated, &app.terms())),
-        None => lines.push(Line::from("No content preview (matched by name).".fg(DIM))),
-    }
-    let preview = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(block);
-    f.render_widget(preview, area);
+    let terms = app.terms();
+    let inner = block.inner(area);
+    let [head, _, body] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    let fallback = match &hit.excerpt {
+        Some(excerpt) => excerpt_lines(excerpt, hit.excerpt_truncated, &terms),
+        None => vec![Line::from("No content preview (matched by name).".fg(DIM))],
+    };
+    app.preview_area = body;
+    let height = usize::from(body.height);
+    let lines = match &mut app.document {
+        Some(doc) => {
+            doc.layout(usize::from(body.width.saturating_sub(2)));
+            let at = format!(" {}% · ⇧↑↓ scroll ", doc.position(height));
+            block = block.title_bottom(Line::from(at.fg(DIM)).right_aligned());
+            Paragraph::new(doc.visible(height, &terms))
+        }
+        None => Paragraph::new(fallback).wrap(Wrap { trim: false }),
+    };
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(header).wrap(Wrap { trim: false }), head);
+    f.render_widget(lines, body);
 }
 
 /// The excerpt from one paragraph (usually a heading) before the best-matching one.
@@ -552,39 +635,6 @@ fn matches(text: &str, terms: &[String]) -> (usize, usize) {
         .filter(|w| terms.iter().any(|t| w.starts_with(t.as_str())))
         .count();
     (distinct, total)
-}
-
-/// Emphasizes words in `text` that start with any query term, case-insensitively.
-fn highlight<'a>(text: &'a str, terms: &[String]) -> Line<'a> {
-    let mark = Style::new().fg(Color::Black).bg(MARK);
-    let mut spans = Vec::new();
-    let mut plain_start = 0;
-    let mut words = text.char_indices().peekable();
-    while let Some((start, c)) = words.next() {
-        if !c.is_alphanumeric() {
-            continue;
-        }
-        let mut end = start + c.len_utf8();
-        while let Some(&(i, c)) = words.peek() {
-            if !c.is_alphanumeric() {
-                break;
-            }
-            end = i + c.len_utf8();
-            words.next();
-        }
-        let word = text[start..end].to_lowercase();
-        if terms.iter().any(|t| word.starts_with(t.as_str())) {
-            if plain_start < start {
-                spans.push(Span::raw(&text[plain_start..start]));
-            }
-            spans.push(Span::styled(&text[start..end], mark));
-            plain_start = end;
-        }
-    }
-    if plain_start < text.len() {
-        spans.push(Span::raw(&text[plain_start..]));
-    }
-    Line::from(spans)
 }
 
 /// "12 KB · 2024-03-01 · page 3 · matched by name, text".
@@ -780,19 +830,68 @@ mod tests {
         assert_eq!(date(1_709_251_200_000), "2024-03-01");
     }
 
-    #[test]
-    fn highlight_marks_prefix_matches_only() {
-        let line = highlight(
-            "Princeton University, B.S.E. Computer Science",
-            &["princeton".into(), "comput".into()],
-        );
-        let marked: Vec<_> = line
-            .spans
-            .iter()
-            .filter(|s| s.style.bg == Some(MARK))
-            .map(|s| s.content.as_ref())
+    fn screen(app: &mut App) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
             .collect();
-        assert_eq!(marked, ["Princeton", "Computer"]);
+        if std::env::var_os("ROVE_SHOW").is_some() {
+            #[allow(clippy::print_stdout)]
+            {
+                println!("{}", rows.join("\n"));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn the_preview_opens_at_the_passage_and_scrolls() {
+        let text: String = (1..=60)
+            .map(|i| match i {
+                40 => "The tenant must give thirty days written notice.\n\n".to_owned(),
+                _ => format!("Clause {i} is about something else entirely.\n\n"),
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        let start = text.find("The tenant").unwrap();
+        let hit: Hit = serde_json::from_value(serde_json::json!({
+            "path": "/Users/me/Documents/lease.txt", "excerpt": "The tenant must give",
+            "excerpt_truncated": false, "start_byte": start, "end_byte": start + 48,
+            "page": null, "page_end": null, "size": 2048, "modified_unix_ms": 0,
+            "content_hash": "", "stale": false, "matched_by": ["text"],
+        }))
+        .unwrap();
+        let mut app = app();
+        typed(&mut app, "tenant notice");
+        app.results = vec![hit];
+        app.list.select(Some(0));
+        app.sync_document(|_| Some(text.clone()));
+
+        let rows = screen(&mut app);
+        let passage = rows.iter().position(|r| r.contains("The tenant")).unwrap();
+        assert!(rows[passage].contains("▎ The tenant"));
+        assert!(rows[passage - 2].contains("Clause 39"));
+        assert!(rows.iter().any(|r| r.contains("% · ⇧↑↓ scroll")));
+
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        let rows = screen(&mut app);
+        assert!(!rows.iter().any(|r| r.contains("Clause 39")));
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: app.preview_area.x + 1,
+            row: app.preview_area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let up = wheel(MouseEventKind::ScrollUp);
+        for _ in 0..40 {
+            app.mouse(up);
+        }
+        assert!(screen(&mut app).iter().any(|r| r.contains("Clause 1 ")));
     }
 
     #[test]

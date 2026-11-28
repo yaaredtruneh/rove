@@ -110,6 +110,21 @@ pub struct Hit {
     pub matched_by: Vec<String>,
 }
 
+impl Hit {
+    /// The path exactly as on disk, even when it is not valid UTF-8.
+    pub fn exact_path(&self) -> Result<PathBuf> {
+        let Some(hex) = &self.path_bytes_hex else {
+            return Ok(self.path.clone());
+        };
+        ensure!(hex.len().is_multiple_of(2), "odd-length hex path");
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(store::from_bytes(bytes))
+    }
+}
+
 /// Where the time went, in milliseconds.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Timings {

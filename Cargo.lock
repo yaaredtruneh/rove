@@ -2428,6 +2428,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "unicode-normalization",
+ "unicode-width",
  "zip",
 ]
 

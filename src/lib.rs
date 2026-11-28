@@ -21,9 +21,9 @@
 //!   [`fulltext`] for words, [`vector`] arithmetic over the snapshot for meaning) and
 //!   fuses their rankings. [`excerpt`] picks the passage shown for each result.
 //!
-//! Screens: [`tui`] is interactive search, [`setup`] the folder screen, [`progress`] the
-//! indexing view; [`ui`] holds what they share. [`commands`] implements each `rove`
-//! command on top of all this.
+//! Screens: [`tui`] is interactive search with a [`preview`] pane, [`setup`] the folder
+//! screen, [`progress`] the indexing view; [`ui`] holds what they share. [`commands`]
+//! implements each `rove` command on top of all this.
 //!
 //! [`bench`] and [`eval`] measure speed and quality during development.
 
@@ -45,6 +45,7 @@ pub mod fulltext;
 pub mod ingest;
 pub mod model;
 pub mod names;
+pub mod preview;
 pub mod progress;
 pub mod search;
 pub mod setup;

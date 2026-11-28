@@ -10,10 +10,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    ffi::OsString,
     fs,
     io::{self, IsTerminal, Write},
-    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
 };
 
@@ -298,12 +296,7 @@ pub fn search(dir: &Path, threads: usize, request: &Request, output: Output) -> 
         return Ok(());
     }
     for hit in response.results {
-        // Paths that are not UTF-8 travel as hex so they print byte for byte.
-        let path = match hit.path_bytes_hex {
-            Some(hex) => PathBuf::from(OsString::from_vec(decode_hex(&hex)?)),
-            None => hit.path,
-        };
-        out.write_all(store::path_bytes(&path))?;
+        out.write_all(store::path_bytes(&hit.exact_path()?))?;
         out.write_all(if let Output::Nul = output {
             b"\0"
         } else {
@@ -311,14 +304,6 @@ pub fn search(dir: &Path, threads: usize, request: &Request, output: Output) -> 
         })?;
     }
     Ok(())
-}
-
-fn decode_hex(hex: &str) -> Result<Vec<u8>> {
-    ensure!(hex.len().is_multiple_of(2), "odd-length hex path");
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| Ok(u8::from_str_radix(&hex[i..i + 2], 16)?))
-        .collect()
 }
 
 /// `rove __extract PATH OUTPUT`: the child process behind [`extract::extract_bounded`].

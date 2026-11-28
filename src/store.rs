@@ -126,6 +126,14 @@ pub fn generation(conn: &Connection) -> Result<u64> {
         .parse()?)
 }
 
+/// The extracted text of an indexed file; byte offsets in results refer to it.
+pub fn body(conn: &Connection, path: &Path) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT body FROM files WHERE path=?1")?
+        .query_row([path_bytes(path)], |r| r.get(0))
+        .optional()?)
+}
+
 /// A path as stored.
 pub fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
