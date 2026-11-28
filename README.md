@@ -24,6 +24,19 @@ below; git's own ignore files are not read. Hidden files and `~/Library` are nev
 searched. Enter starts indexing, shown full screen with progress and time left; search
 opens when it finishes.
 
+Search lists files as you type, with a preview of the focused one: the whole document,
+opened at the passage that matched (marked in the margin), the query's words highlighted
+throughout. ↑/↓ move through results; the mouse wheel over the preview, Shift-↑/↓, or
+PgUp/PgDn scroll the document. Enter opens the file, Ctrl-O reveals it in Finder.
+
+Installed apps and the open tabs of running browsers (Safari, Chrome, Arc, Brave, Edge)
+are listed above the files when they match: "saf" finds Safari, "vsc" Visual Studio
+Code, "pull req" the tab you left open. Enter opens the app or switches to the exact
+tab. Tabs are read with Apple events, so the first search asks once per browser whether
+your terminal may control it; a browser you refuse is skipped. Apps and tabs are matched
+in the search screen only; they are never indexed, written to disk, or shown to the
+command line or agents.
+
 Later, `rove` opens search immediately; Ctrl-S in search (or `rove setup`) reopens the
 folder screen. `rove index` re-checks the chosen folders (unchanged files are skipped
 without being read). `rove reset` deletes the index and starts over, keeping the
@@ -188,16 +201,34 @@ active daemon request bounds concurrent inference; slow clients have read/write 
   ARM64 scans use NEON. Cold startup differs from warm CLI latency. The local socket
   directory is private and peers must have the current UID.
 
-## Tests and reproducible benchmarks
+## Checks
+
+One script says whether the tree is good, modeled on how [uv](https://github.com/astral-sh/uv)
+and [ruff](https://github.com/astral-sh/ruff) gate changes:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --release --locked
-# Opt-in real-model test: uses only this prepared local model, never downloads.
-ROVE_TEST_MODEL="$HOME/Library/Application Support/Rove/model" \
-  cargo test --release --test end_to_end -- --ignored --test-threads=1
+brew install cargo-nextest typos-cli cargo-deny cargo-shear   # once
+git config core.hooksPath scripts/hooks                       # once: --fast before each commit
+scripts/check.sh --fast   # format, spelling, module docs, 100-column lines, Clippy pedantic
+scripts/check.sh          # + every test (nextest), advisories and licenses, unused deps
+scripts/check.sh --full   # + the real-model lifecycle test and the search-quality gate
 ```
+
+The quality gate indexes `testdata/demo-home`, runs its 80 labeled queries, and fails if
+any mode's score falls below `testdata/demo-home.baseline.json` or hybrid falls below the
+best single branch. Raise the baseline when search improves; never lower it to pass.
+
+`scripts/stress.py --files N` builds a synthetic tree of N files, hostile on purpose
+(20,000 files in one folder, 200 levels deep, odd names, binary and oversized files,
+symlink loops, unreadable folders, `node_modules`), then measures the first index, a
+no-change reindex, a reindex after 1% churn, search latency, peak memory, and index size.
+On an M2 with 8 GB, 40,000 files index in 15 s, reindex in 0.5 s, and search in under
+8 ms at p95. Rove uses macOS APIs, so a large run needs a Mac server.
+
+## Reproducible benchmarks
+
+The real-model test (`scripts/check.sh --full`) uses only a prepared local model and
+never downloads: `ROVE_TEST_MODEL`, else `.rove-demo/model`, else the installed one.
 
 For isolated performance measurements, choose a fresh directory outside your real index:
 
@@ -231,8 +262,7 @@ rove --data-dir /tmp/rove-quality evaluate > quality.json
 
 The labels contain 30 positive queries plus four unrelated queries, with per-query
 outcomes and excerpts for name/text/semantic/hybrid. The fixtures are authored CC0 test
-material. The initial direct experiment (`evaluate --direct`) uses a simple token-overlap
-baseline; the final evaluation uses the real full-text and fusion engine. Do not equate fixture
+material. Do not equate fixture
 success with real-world retrieval accuracy or an absence of irrelevant suggestions.
 
 The proposed warm hybrid p95 ≤100 ms at 100k chunks is a design goal, not a universal

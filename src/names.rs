@@ -159,12 +159,17 @@ fn file_terms(path: &Path, roots: &[&[u8]]) -> (Vec<(String, u8)>, usize) {
 impl NameIndex {
     /// Indexes `files`' names; folders count only below the root that contains them.
     pub fn build(files: &[File], roots: &[PathBuf]) -> Self {
+        Self::from_paths(files.iter().map(|f| f.path.as_path()), roots)
+    }
+
+    /// Indexes the names of `paths`; result numbers are positions in `paths`.
+    pub fn from_paths<'a>(paths: impl Iterator<Item = &'a Path>, roots: &[PathBuf]) -> Self {
         let mut roots: Vec<&[u8]> = roots.iter().map(|r| r.as_os_str().as_bytes()).collect();
         roots.sort_unstable();
         let mut map: HashMap<String, Vec<(u32, u8)>> = HashMap::new();
-        let mut stem_len = Vec::with_capacity(files.len());
-        for (i, f) in files.iter().enumerate() {
-            let (terms, stem_words) = file_terms(&f.path, &roots);
+        let mut stem_len = Vec::new();
+        for (i, path) in paths.enumerate() {
+            let (terms, stem_words) = file_terms(path, &roots);
             stem_len.push(stem_words.min(255) as u8);
             for (t, kind) in terms {
                 map.entry(t).or_default().push((i as u32, kind));

@@ -43,6 +43,7 @@ pub mod excerpt;
 pub mod extract;
 pub mod fulltext;
 pub mod ingest;
+pub mod live;
 pub mod model;
 pub mod names;
 pub mod preview;

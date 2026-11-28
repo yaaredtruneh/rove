@@ -1,7 +1,8 @@
 //! Interactive search: results update on every keystroke, and the focused result's
 //! whole document is previewed, opened at the passage that matched, with the query's
 //! words highlighted. ↑/↓ move through results; the wheel, ⇧↑/⇧↓ and PgUp/PgDn scroll
-//! the preview.
+//! the preview. Installed apps and open browser tabs ([`crate::live`]) are listed
+//! above the files when they match.
 //!
 //! Queries go to the daemon from a worker thread, so typing never waits for a search.
 //! Each query carries a sequence number; a response older than the one on screen is
@@ -9,6 +10,7 @@
 
 use crate::{
     daemon,
+    live::{self, Browser, Item, Live},
     preview::{Document, Documents, highlight},
     search::{Hit, Mode, Request, Response, is_stopword},
     ui::{ACCENT, DIM, SELECTED, elide_front, file_name, tilde},
@@ -56,6 +58,8 @@ pub enum Exit {
 pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
     let searcher = Searcher::spawn(dir.to_owned());
     let mut documents = Documents::new(dir);
+    // Started on the first keystroke, so nothing asks to read tabs before a search.
+    let mut live_updates: Option<mpsc::Receiver<Live>> = None;
     let mut app = App::new(History::load(dir.join("history")), limit);
     let mut terminal = ratatui::init();
     // Dictation tools and the clipboard paste whole phrases; take them as one edit so
@@ -65,6 +69,9 @@ pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
         loop {
             while let Ok((seq, response)) = searcher.results.try_recv() {
                 app.receive(seq, response);
+            }
+            for live in live_updates.iter().flat_map(mpsc::Receiver::try_iter) {
+                app.set_live(live);
             }
             app.sync_document(|hit| documents.text(hit));
             terminal.draw(|f| draw(f, &mut app))?;
@@ -88,6 +95,9 @@ pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
                 Step::Exit(exit) => return Ok(exit),
                 Step::Open => app.open(),
                 Step::Reveal => app.reveal(),
+            }
+            if live_updates.is_none() && !app.query.is_empty() {
+                live_updates = Some(live::spawn());
             }
             if let Some(job) = app.take_search() {
                 searcher.jobs.send(job)?;
@@ -204,6 +214,9 @@ struct App {
     seq: u64,
     shown_seq: u64,
     results: Vec<Hit>,
+    /// The latest apps and tabs, and those matching the query, listed above `results`.
+    live: Option<Live>,
+    live_hits: Vec<Item>,
     list: ListState,
     latency_ms: Option<f64>,
     status: Option<String>,
@@ -227,6 +240,8 @@ impl App {
             seq: 0,
             shown_seq: 0,
             results: Vec::new(),
+            live: None,
+            live_hits: Vec::new(),
             list: ListState::default(),
             latency_ms: None,
             status: None,
@@ -278,8 +293,40 @@ impl App {
         }
     }
 
+    /// The focused file, if the focus is on a file.
     fn selected(&self) -> Option<&Hit> {
-        self.list.selected().and_then(|i| self.results.get(i))
+        let i = self.list.selected()?.checked_sub(self.live_hits.len())?;
+        self.results.get(i)
+    }
+
+    /// The focused app or tab, if the focus is on one.
+    fn selected_live(&self) -> Option<&Item> {
+        self.live_hits.get(self.list.selected()?)
+    }
+
+    fn set_live(&mut self, live: Live) {
+        self.live = Some(live);
+        self.match_live();
+    }
+
+    /// Re-matches apps and tabs against the query, keeping the focus on the same file
+    /// when the number of rows above it changes.
+    fn match_live(&mut self) {
+        let before = (self.list.selected(), self.live_hits.len());
+        self.live_hits = match (&self.live, self.mode) {
+            (Some(live), Mode::Hybrid | Mode::Name) if !self.query.trim().is_empty() => {
+                live.search(&self.query)
+            }
+            _ => Vec::new(),
+        };
+        let rows = self.live_hits.len() + self.results.len();
+        let focus = match before {
+            (Some(i), above) if i >= above => Some(i - above + self.live_hits.len()),
+            (Some(i), _) => Some(i),
+            (None, _) => Some(0),
+        };
+        self.list
+            .select(focus.filter(|_| rows > 0).map(|i| i.min(rows - 1)));
     }
 
     /// The query's words worth highlighting.
@@ -354,6 +401,7 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.mode = next_mode(self.mode, key.code == KeyCode::Tab);
                 self.edited = true;
+                self.match_live();
             }
             KeyCode::Backspace => {
                 self.query.pop();
@@ -407,6 +455,7 @@ impl App {
         }
         self.seq += 1;
         self.status = None;
+        self.match_live();
         if self.query.trim().is_empty() {
             self.shown_seq = self.seq;
             self.results.clear();
@@ -427,6 +476,17 @@ impl App {
 
     fn open(&mut self) {
         self.history.record(&self.query);
+        if let Some(item) = self.selected_live().cloned() {
+            let verb = match item {
+                Item::App { .. } => "Opened",
+                Item::Tab { .. } => "Switched to",
+            };
+            self.status = Some(match item.activate() {
+                Ok(()) => format!("{verb} {}", item.title()),
+                Err(e) => format!("Could not open {}: {e:#}", item.title()),
+            });
+            return;
+        }
         if let Some(path) = self.selected().map(|h| h.path.clone()) {
             self.status = Some(match Command::new("open").arg(&path).status() {
                 Ok(s) if s.success() => format!("Opened {}", file_name(&path)),
@@ -437,7 +497,12 @@ impl App {
 
     fn reveal(&mut self) {
         self.history.record(&self.query);
-        if let Some(path) = self.selected().map(|h| h.path.clone()) {
+        let path = match self.selected_live() {
+            Some(Item::App { path, .. }) => Some(path.clone()),
+            Some(Item::Tab { .. }) => None,
+            None => self.selected().map(|h| h.path.clone()),
+        };
+        if let Some(path) = path {
             let _ = Command::new("open").arg("-R").arg(&path).status();
             self.status = Some(format!("Revealed {} in Finder", file_name(&path)));
         }
@@ -520,36 +585,111 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let width = usize::from(area.width.saturating_sub(9));
-    let items: Vec<ListItem> = app
-        .results
+    let live = app
+        .live_hits
         .iter()
-        .map(|hit| {
-            let (tag, color) = type_tag(&hit.path);
-            let parent = hit
-                .path
-                .parent()
-                .map(|p| elide_front(&tilde(p, home.as_deref()), width));
-            ListItem::new(Text::from(vec![
-                Line::from(vec![
-                    Span::styled(format!(" {tag:<4}"), Style::new().fg(color).bold()),
-                    Span::raw(" "),
-                    Span::raw(file_name(&hit.path)).bold(),
-                ]),
-                Line::from(vec![
-                    Span::raw("      "),
-                    Span::raw(parent.unwrap_or_default()).fg(DIM),
-                ]),
-            ]))
-        })
-        .collect();
-    let list = List::new(items)
+        .map(|item| live_row(item, home.as_deref(), width));
+    let files = app.results.iter().map(|hit| {
+        let (tag, color) = type_tag(&hit.path);
+        let parent = hit
+            .path
+            .parent()
+            .map(|p| elide_front(&tilde(p, home.as_deref()), width));
+        ListItem::new(Text::from(vec![
+            Line::from(vec![
+                Span::styled(format!(" {tag:<4}"), Style::new().fg(color).bold()),
+                Span::raw(" "),
+                Span::raw(file_name(&hit.path)).bold(),
+            ]),
+            Line::from(vec![
+                Span::raw("      "),
+                Span::raw(parent.unwrap_or_default()).fg(DIM),
+            ]),
+        ]))
+    });
+    let list = List::new(live.chain(files).collect::<Vec<_>>())
         .block(block)
         .highlight_style(Style::new().bg(SELECTED))
         .highlight_symbol("▌");
     f.render_stateful_widget(list, area, &mut app.list);
 }
 
+const APP_COLOR: Color = Color::Rgb(125, 207, 255);
+const TAB_COLOR: Color = Color::Rgb(255, 158, 100);
+
+fn live_row<'a>(item: &Item, home: Option<&Path>, width: usize) -> ListItem<'a> {
+    let (tag, color, detail) = match item {
+        Item::App { path, running } => {
+            let folder = path.parent().map(|p| tilde(p, home)).unwrap_or_default();
+            let state = if *running { "running · " } else { "" };
+            ("APP", APP_COLOR, format!("{state}{folder}"))
+        }
+        Item::Tab { browser, url, .. } => ("TAB", TAB_COLOR, format!("{} · {url}", browser.app())),
+    };
+    let detail: String = detail.chars().take(width).collect();
+    ListItem::new(Text::from(vec![
+        Line::from(vec![
+            Span::styled(format!(" {tag:<4}"), Style::new().fg(color).bold()),
+            Span::raw(" "),
+            Span::raw(item.title()).bold(),
+        ]),
+        Line::from(vec![Span::raw("      "), Span::raw(detail).fg(DIM)]),
+    ]))
+}
+
+/// An app: where it is, whether it's running, and a browser's open tabs. A tab: its
+/// page and browser.
+fn draw_live_preview(f: &mut Frame, app: &App, item: &Item, area: Rect) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut lines = vec![Line::from(item.title().bold().fg(ACCENT))];
+    match item {
+        Item::App { path, running } => {
+            lines.push(Line::from(tilde(path, home.as_deref()).fg(DIM)));
+            let state = if *running { "Running" } else { "Not running" };
+            lines.push(Line::from(format!("Application · {state}").fg(DIM)));
+            lines.push(Line::from(""));
+            let browser = Browser::from_app(&live::app_name(path));
+            let tabs: Vec<_> = browser
+                .zip(app.live.as_ref())
+                .map(|(b, live)| live.tabs(b).map(Item::title).collect())
+                .unwrap_or_default();
+            if !tabs.is_empty() {
+                lines.push(Line::from(format!("{} open tabs", tabs.len()).fg(DIM)));
+                lines.extend(tabs.into_iter().map(|t| Line::from(format!("  {t}"))));
+                lines.push(Line::from(""));
+            }
+            let action = if *running {
+                "⏎ switch to it"
+            } else {
+                "⏎ open it"
+            };
+            lines.push(Line::from(
+                format!("{action}   ^O reveal in Finder").fg(DIM),
+            ));
+        }
+        Item::Tab { browser, url, .. } => {
+            lines.push(Line::from(url.clone().fg(DIM)));
+            lines.push(Line::from(format!("Open tab in {}", browser.app()).fg(DIM)));
+            lines.push(Line::from(""));
+            lines.push(Line::from("⏎ switch to this tab".fg(DIM)));
+        }
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
+}
+
 fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
+    if let Some(item) = app.selected_live().cloned() {
+        draw_live_preview(f, app, &item, area);
+        return;
+    }
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM));
@@ -682,7 +822,7 @@ fn type_tag(path: &Path) -> (&'static str, Color) {
         "md" | "markdown" | "txt" | "rst" => ("TXT", Color::Rgb(158, 206, 106)),
         "py" | "c" | "h" | "rs" | "js" | "ts" | "go" => ("CODE", Color::Rgb(187, 154, 247)),
         "png" | "jpg" | "jpeg" | "heic" | "gif" => ("IMG", Color::Rgb(224, 175, 104)),
-        "app" => ("APP", Color::Rgb(125, 207, 255)),
+        "app" => ("APP", APP_COLOR),
         _ => ("FILE", DIM),
     }
 }
@@ -892,6 +1032,58 @@ mod tests {
             app.mouse(up);
         }
         assert!(screen(&mut app).iter().any(|r| r.contains("Clause 1 ")));
+    }
+
+    #[test]
+    fn apps_and_tabs_are_listed_above_files_and_keep_the_focus_steady() {
+        let mut app = app();
+        typed(&mut app, "git");
+        app.take_search();
+        app.results = vec![
+            serde_json::from_value(serde_json::json!({
+                "path": "/Users/me/Projects/notes on git.md", "excerpt": null,
+                "excerpt_truncated": false, "start_byte": null, "end_byte": null,
+                "page": null, "page_end": null, "size": 10, "modified_unix_ms": 0,
+                "content_hash": "", "stale": false, "matched_by": ["name"],
+            }))
+            .unwrap(),
+        ];
+        let apps = vec![
+            Item::App {
+                path: "/Applications/GitHub Desktop.app".into(),
+                running: true,
+            },
+            Item::Tab {
+                browser: Browser::Safari,
+                window: 3,
+                index: 2,
+                title: "Pull requests".into(),
+                url: "https://github.com/me/rove/pulls".into(),
+            },
+        ];
+        app.set_live(Live::new(apps.clone()));
+        let rows = screen(&mut app);
+        let order: Vec<_> = ["GitHub Desktop", "Pull requests", "notes on git.md"]
+            .iter()
+            .map(|t| rows.iter().position(|r| r.contains(t)).unwrap())
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!(rows.iter().any(|r| r.contains("Application · Running")));
+
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert!(app.selected().is_some());
+        app.set_live(Live::new(apps[..1].to_vec()));
+        assert_eq!(app.list.selected(), Some(1));
+        assert!(app.selected().is_some(), "still on the file");
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.mode, Mode::Text);
+        assert!(
+            app.live_hits.is_empty(),
+            "apps belong to name and hybrid search"
+        );
     }
 
     #[test]
