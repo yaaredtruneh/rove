@@ -7,7 +7,8 @@
 //!
 //! Tabs are read with Apple events, so macOS asks once per browser whether the terminal
 //! may control it. Until that is answered, and whenever a browser says no or is too busy
-//! to answer, its tabs are left out and [`Live::access`] says why.
+//! to answer, its tabs are left out and [`Live::access`] says why. `ROVE_NO_TABS=1`
+//! skips tabs entirely, so automated runs never send Apple events.
 
 use crate::names::NameIndex;
 use anyhow::{Result, ensure};
@@ -245,21 +246,23 @@ pub fn spawn() -> mpsc::Receiver<Live> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let home = std::env::var_os("HOME").map(PathBuf::from);
+        let read_tabs = std::env::var_os("ROVE_NO_TABS").is_none();
         let mut answered = HashSet::new();
         loop {
             let running = running_apps();
             let apps = apps(home.as_deref(), &running);
+            let browsers = if read_tabs { running } else { HashSet::new() };
             if answered.is_empty() {
                 let waiting = Browser::ALL
                     .into_iter()
-                    .filter(|b| running.contains(b.app()))
+                    .filter(|b| browsers.contains(b.app()))
                     .map(|b| (b, Refusal::NoAnswer))
                     .collect();
                 if tx.send(Live::new(apps.clone()).refused(waiting)).is_err() {
                     break;
                 }
             }
-            let (tabs, refused) = all_tabs(&running, &mut answered);
+            let (tabs, refused) = all_tabs(&browsers, &mut answered);
             let live = Live::new(apps.into_iter().chain(tabs).collect()).refused(refused);
             if tx.send(live).is_err() {
                 break;
