@@ -332,6 +332,33 @@ impl Throttle<'_> {
     }
 }
 
+struct Pending {
+    path: PathBuf,
+    hash: String,
+    size: u64,
+    modified: u64,
+    body: Extracted,
+    chunks: Vec<Chunk>,
+    vectors: Vec<Vec<f32>>,
+}
+
+/// Prepared changes are published whenever this much is staged, bounding memory on
+/// large folders and keeping finished work if a run is interrupted.
+const BATCH_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct Batch {
+    pending: Vec<Pending>,
+    touched: Vec<(PathBuf, u64, u64)>,
+    failed: Vec<(PathBuf, String)>,
+}
+
+/// After the whole walk: what existed before, and what was seen, to detect removals.
+struct Walked<'a> {
+    old: Vec<PathBuf>,
+    seen: &'a HashSet<PathBuf>,
+}
+
 pub fn index(
     dir: &Path,
     roots: &[PathBuf],
@@ -372,21 +399,11 @@ pub fn index(
             "cannot index the data directory itself"
         );
     }
-    // Compute changes before the transaction. Inference never blocks readers or a writer lock.
-    struct Pending {
-        path: PathBuf,
-        hash: String,
-        size: u64,
-        modified: u64,
-        body: Extracted,
-        chunks: Vec<Chunk>,
-        vectors: Vec<Vec<f32>>,
-    }
+    // Compute changes outside transactions. Inference never blocks readers or a writer lock.
     let mut staged_bytes = 0usize;
-    let mut pending = Vec::new();
+    let mut batch = Batch::default();
+    let mut expected_generation = expected_generation;
     let mut seen = HashSet::new();
-    let mut failed = Vec::new();
-    let mut touched = Vec::new();
     let mut old = Vec::new();
     {
         let mut stmt = conn.prepare("SELECT path FROM files")?;
@@ -417,7 +434,7 @@ pub fn index(
             report.files_seen += 1;
             progress.show(|| Status {
                 checked: report.files_seen,
-                changed: pending.len() + failed.len(),
+                changed: report.updated + batch.pending.len() + report.failures.len(),
                 chunks: report.chunks,
                 saving: false,
                 path: path.clone(),
@@ -459,7 +476,7 @@ pub fn index(
                 if let Some((h, _, _, false)) = &prior
                     && *h == hash
                 {
-                    touched.push((path.clone(), size, modified));
+                    batch.touched.push((path.clone(), size, modified));
                     return Ok(None);
                 }
                 let body = match bytes {
@@ -519,41 +536,79 @@ pub fn index(
                             .iter()
                             .map(|c| c.embedding_text.len())
                             .sum::<usize>();
-                    ensure!(
-                        staged_bytes <= 512 * 1024 * 1024,
-                        "indexing batch exceeds 512 MiB staging budget; select smaller roots"
-                    );
-                    pending.push(p);
+                    batch.pending.push(p);
+                    if staged_bytes >= BATCH_BYTES {
+                        publish(
+                            dir,
+                            &mut conn,
+                            &model.identity,
+                            &mut expected_generation,
+                            &roots,
+                            std::mem::take(&mut batch),
+                            None,
+                            &mut report,
+                        )?;
+                        staged_bytes = 0;
+                    }
                 }
                 Ok(None) => report.unchanged += 1,
                 Err(e) => {
                     let message = format!("{}: {e:#}", path.display());
                     report.failures.push(message.clone());
-                    failed.push((path, message));
+                    batch.failed.push((path, message));
                 }
             }
         }
     }
     (progress.report)(&Status {
         checked: report.files_seen,
-        changed: pending.len() + failed.len(),
+        changed: report.updated + batch.pending.len() + report.failures.len(),
         chunks: report.chunks,
         saving: true,
         path: PathBuf::new(),
     });
+    publish(
+        dir,
+        &mut conn,
+        &model.identity,
+        &mut expected_generation,
+        &roots,
+        batch,
+        Some(Walked { old, seen: &seen }),
+        &mut report,
+    )?;
+    drop(conn);
+    crate::snapshot::refresh(dir, &model.identity)?;
+    report.elapsed_ms = crate::bench::elapsed(started);
+    Ok(report)
+}
+
+/// Writes one batch in a transaction and updates the full-text index. With `walked`,
+/// also removes files that disappeared from the roots.
+#[allow(clippy::too_many_arguments)]
+fn publish(
+    dir: &Path,
+    conn: &mut rusqlite::Connection,
+    identity: &str,
+    expected_generation: &mut String,
+    roots: &[PathBuf],
+    batch: Batch,
+    walked: Option<Walked>,
+    report: &mut IndexReport,
+) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Concurrent indexers could have prepared against different snapshots. Reject instead
     // of publishing changes against a generation they did not observe.
     let current_generation = store::get(&tx, "generation")?.context("missing generation")?;
     ensure!(
-        current_generation == expected_generation,
+        current_generation == *expected_generation,
         "index changed during preparation; retry indexing"
     );
     let generation = current_generation.parse::<u64>()?;
-    let before = crate::snapshot::key(&tx, &model.identity)?;
+    let before = crate::snapshot::key(&tx, identity)?;
     let mut updated = Vec::new();
     let mut removed = Vec::new();
-    for p in pending {
+    for p in batch.pending {
         tx.execute("INSERT INTO files(path,display_path,ext,hash,size,modified,body,pages) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(path) DO UPDATE SET display_path=excluded.display_path,ext=excluded.ext,hash=excluded.hash,size=excluded.size,modified=excluded.modified,body=excluded.body,pages=excluded.pages",params![store::path_bytes(&p.path),p.path.to_string_lossy(),extension(&p.path),p.hash,i64::try_from(p.size)?,i64::try_from(p.modified)?,p.body.text,serde_json::to_string(&p.body.pages)?])?;
         let id: i64 = tx.query_row(
             "SELECT id FROM files WHERE path=?1",
@@ -571,7 +626,7 @@ pub fn index(
         updated.push((id, p.body.text));
         report.updated += 1;
     }
-    for (path, size, modified) in touched {
+    for (path, size, modified) in batch.touched {
         tx.execute(
             "UPDATE files SET size=?2,modified=?3 WHERE path=?1",
             params![
@@ -581,7 +636,7 @@ pub fn index(
             ],
         )?;
     }
-    for (path, error) in failed {
+    for (path, error) in batch.failed {
         let meta = fs::symlink_metadata(&path).ok();
         let size = meta.as_ref().map_or(0, |m| m.len());
         let modified = meta
@@ -591,55 +646,55 @@ pub fn index(
         tx.execute("INSERT OR IGNORE INTO files(path,display_path,ext,hash,size,modified,body,pages) VALUES(?1,?2,?3,'extraction-failed',?4,?5,'','[]')",params![store::path_bytes(&path),path.to_string_lossy(),extension(&path),i64::try_from(size)?,i64::try_from(modified)?])?;
         tx.execute("INSERT INTO failures VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET error=excluded.error",params![store::path_bytes(&path),error])?;
     }
-    for path in old {
-        if roots.iter().any(|r| path.starts_with(r)) && !seen.contains(&path) {
-            let id: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM files WHERE path=?1",
+    if let Some(walked) = walked {
+        for path in walked.old {
+            if roots.iter().any(|r| path.starts_with(r)) && !walked.seen.contains(&path) {
+                let id: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM files WHERE path=?1",
+                        [store::path_bytes(&path)],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                removed.extend(id);
+                tx.execute(
+                    "DELETE FROM files WHERE path=?1",
                     [store::path_bytes(&path)],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            removed.extend(id);
-            tx.execute(
-                "DELETE FROM files WHERE path=?1",
-                [store::path_bytes(&path)],
-            )?;
-            tx.execute(
-                "DELETE FROM failures WHERE path=?1",
-                [store::path_bytes(&path)],
-            )?;
-            report.removed += 1;
+                )?;
+                tx.execute(
+                    "DELETE FROM failures WHERE path=?1",
+                    [store::path_bytes(&path)],
+                )?;
+                report.removed += 1;
+            }
         }
-    }
-    // Remove failed-new-file records when those files are subsequently removed as well.
-    let failures: Vec<Vec<u8>> = {
-        let mut stmt = tx.prepare("SELECT path FROM failures")?;
-        stmt.query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    for bytes in failures {
-        let path = store::from_bytes(bytes.clone());
-        if roots.iter().any(|r| path.starts_with(r)) && !seen.contains(&path) {
-            tx.execute("DELETE FROM failures WHERE path=?1", [bytes])?;
+        // Remove failed-new-file records when those files are subsequently removed as well.
+        let failures: Vec<Vec<u8>> = {
+            let mut stmt = tx.prepare("SELECT path FROM failures")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for bytes in failures {
+            let path = store::from_bytes(bytes.clone());
+            if roots.iter().any(|r| path.starts_with(r)) && !walked.seen.contains(&path) {
+                tx.execute("DELETE FROM failures WHERE path=?1", [bytes])?;
+            }
         }
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     for root in roots {
-        tx.execute("INSERT INTO roots VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET indexed_at=excluded.indexed_at",params![store::path_bytes(&root),i64::try_from(now)?])?;
+        tx.execute("INSERT INTO roots VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET indexed_at=excluded.indexed_at",params![store::path_bytes(root),i64::try_from(now)?])?;
     }
     report.generation = generation + 1;
-    store::set(&tx, "model", &model.identity)?;
+    store::set(&tx, "model", identity)?;
     store::set(&tx, "generation", &report.generation.to_string())?;
-    let after = crate::snapshot::key(&tx, &model.identity)?;
+    let after = crate::snapshot::key(&tx, identity)?;
     tx.commit()?;
-    drop(conn);
+    *expected_generation = report.generation.to_string();
     let reader = store::read(dir)?;
     crate::fulltext::FullText::open_or_create(dir)?
         .apply(&reader, &before, &after, &updated, &removed)?;
-    crate::snapshot::refresh(dir, &model.identity)?;
-    report.elapsed_ms = crate::bench::elapsed(started);
-    Ok(report)
+    Ok(())
 }
 
 /// Stops searching `removed` roots: deletes their files from the index, except files

@@ -570,7 +570,9 @@ pub fn indexing<T: Send + 'static>(
                 && key.code == KeyCode::Char('c')
             {
                 ratatui::restore();
-                eprintln!("Indexing stopped; nothing from this run was saved.");
+                eprintln!(
+                    "Indexing stopped. Files indexed so far stay searchable; run `rove index` to finish."
+                );
                 std::process::exit(130);
             }
         }
@@ -662,7 +664,8 @@ fn draw_indexing(
     };
     f.render_widget(Paragraph::new(path.fg(DIM)), current);
     f.render_widget(
-        Paragraph::new(" ^C stop (nothing from this run is saved)").fg(DIM),
+        Paragraph::new(" ^C stop (files indexed so far stay searchable; `rove index` continues)")
+            .fg(DIM),
         footer,
     );
 }
