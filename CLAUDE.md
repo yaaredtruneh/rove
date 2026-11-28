@@ -11,8 +11,8 @@ modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadm
 
 | Command | When |
 |---|---|
-| `scripts/check.sh --fast` | Every commit: format, spelling, `clippy -D warnings` (pedantic). |
-| `scripts/check.sh` | Before done: adds all tests. |
+| `scripts/check.sh --fast` | While working: format, spelling, `clippy -D warnings` (pedantic). |
+| `scripts/check.sh` | Before the pull request: adds all tests. |
 | `scripts/check.sh --full` | Search, indexing or extraction changed: adds real-model tests and the quality gate. |
 | `scripts/equivalence.sh [BASE]` | A refactor: proves the index and 320 searches are unchanged. |
 | `target/release/rove --data-dir .rove-demo "query"` | Run it on the demo folder (`scripts/demo.sh` indexes it). |

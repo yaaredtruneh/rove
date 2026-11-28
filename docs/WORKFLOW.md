@@ -7,7 +7,7 @@ this page is for the person.
 flowchart TD
     plan["1. YOU: plan with the agent (Plan mode)"] -->|approve plan| auto["2. YOU: switch to auto-accept edits"]
     auto --> build["3. Agent: implement, then simplify once"]
-    build --> check["4. Agent: verify + code-review"]
+    build --> check["4. Agent: verify (scripts/check.sh + run the program) + code-review"]
     check -->|problems: fix, max 3 rounds| check
     check -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
     pr --> ci["6. CI on macOS: format, lint, tests, evals"]

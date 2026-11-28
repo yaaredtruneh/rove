@@ -220,7 +220,6 @@ and [ruff](https://github.com/astral-sh/ruff) gate changes:
 
 ```sh
 brew install cargo-nextest typos-cli cargo-deny cargo-shear   # once
-git config core.hooksPath scripts/hooks                       # once: --fast before each commit
 scripts/check.sh --fast   # format, spelling, module docs, 100-column lines, Clippy pedantic
 scripts/check.sh          # + every test (nextest), advisories and licenses, unused deps
 scripts/check.sh --full   # + the real-model lifecycle test and the search-quality gate

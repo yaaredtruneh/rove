@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Whether the tree is good, in one command. Modeled on how uv and ruff gate changes.
 #
-#   scripts/check.sh --fast   format, spelling, docs, line length, lints (the pre-commit hook)
+#   scripts/check.sh --fast   format, spelling, docs, line length, lints
 #   scripts/check.sh          + every test, dependency advisories/licenses, unused deps
 #   scripts/check.sh --full   + the real-model lifecycle test and the search-quality gate
 #
