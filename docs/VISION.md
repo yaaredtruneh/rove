@@ -151,3 +151,10 @@ New ideas go here with a date, even half-formed ones.
   and reload it on the first keystroke, so Rove costs almost nothing when unused.
 - 2026-11-27 — **Instant as you type**: cache query embeddings and start filename
   results first, so each keystroke feels immediate even before semantic results land.
+- 2026-11-27 — **Live app preview**: searching an open app ("chrome") previews its
+  windows, and for browsers its tabs; arrow through them and Enter jumps to that exact
+  window or tab. Open tabs and windows also become search results themselves ("the PR I
+  had open"), ranked with files. Window titles and switching via the Accessibility API;
+  tab titles and URLs via each browser's scripting interface; thumbnails via
+  ScreenCaptureKit. Screen Recording and Automation permissions are opt-in, and the
+  preview falls back to titles and icons without them.

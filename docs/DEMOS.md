@@ -55,3 +55,9 @@ keeps working. Status: idea → scripted → recorded.
 | "Prepare a packet for my accountant" | Collects every 2023 tax document into one folder | idea |
 | Coding agent: "where do we handle robot authentication?" | Semantic search over a codebase, faster than repeated grep | idea |
 | "Find the photo of the whiteboard from the offsite and summarize it" | Images + OCR for agents | idea |
+
+## Ideas
+
+- **Live app preview** (idea): type "chrome" → the preview shows Chrome's open windows
+  and the tabs in each; arrow through tabs, Enter jumps straight to that tab. "the
+  flight booking" → the open tab, ranked alongside the confirmation PDF.
