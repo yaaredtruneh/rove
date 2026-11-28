@@ -374,7 +374,7 @@ mod tests {
             .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
             .collect();
         if std::env::var_os("ROVE_SHOW").is_some() {
-            #[allow(clippy::print_stdout)]
+            #[allow(clippy::print_stdout, reason = "ROVE_SHOW asks to see the screen")]
             {
                 println!("{}", rows.join("\n"));
             }

@@ -8,8 +8,10 @@
 //! Clients start it on demand ([`ensure_running`]) and restart it when the `rove`
 //! binary has been rebuilt, so a daemon never keeps serving old code.
 
-// Locks, peer credentials and signals are libc calls; each has a SAFETY comment.
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "locks, peer credentials and signals are libc calls; each has a SAFETY comment"
+)]
 
 use crate::{
     search::{Engine, Request, Response},

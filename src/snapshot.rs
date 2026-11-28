@@ -5,8 +5,10 @@
 //! vectors instead of copying them onto its heap. A key built from the database
 //! identifies the generation it was derived from; a mismatch means "rebuild".
 
-// Mapping the file and viewing its bytes as vectors; each has a SAFETY comment.
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "mapping the file and viewing its bytes as vectors; each has a SAFETY comment"
+)]
 
 use crate::{model::DIM, names::NameIndex, store};
 use anyhow::{Context, Result, ensure};

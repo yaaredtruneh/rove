@@ -1,0 +1,105 @@
+# CI: the same gate as `scripts/check.sh --full` on a laptop, on every push and pull
+# request, plus a weekly stress run on a large hostile tree. macOS only: Rove uses
+# macOS APIs (peer credentials, Apple events) and the macOS ONNX Runtime build.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Files in the stress tree"
+        default: "200000"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: check --full
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,typos,cargo-deny,cargo-shear
+
+      # The model is pinned by revision in src/model.rs and checked against its
+      # manifest on load, so a cache keyed on that file can never serve a wrong model.
+      - name: Cache the embedding model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: ~/rove-model
+          key: rove-model-${{ hashFiles('src/model.rs') }}
+
+      - name: Fetch the embedding model
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release --locked
+          mkdir -p ~/rove-fetch
+          target/release/rove --data-dir ~/rove-fetch model fetch
+          mv ~/rove-fetch/model ~/rove-model
+
+      - name: scripts/check.sh --full
+        run: ROVE_TEST_MODEL="$HOME/rove-model" scripts/check.sh --full
+
+  stress:
+    name: stress (${{ inputs.files || '200000' }} files)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache the embedding model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: ~/rove-model
+          key: rove-model-${{ hashFiles('src/model.rs') }}
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Fetch the embedding model
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/rove-fetch
+          target/release/rove --data-dir ~/rove-fetch model fetch
+          mv ~/rove-fetch/model ~/rove-model
+
+      - name: scripts/stress.py
+        run: |
+          python3 scripts/stress.py --files "${{ inputs.files || '200000' }}" \
+            --model ~/rove-model > stress.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stress-${{ github.run_number }}
+          path: stress.json

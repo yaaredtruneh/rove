@@ -1,5 +1,5 @@
-//! Helpers shared by the integration test binaries; each uses a different subset.
-#![allow(dead_code)]
+//! Helpers shared by the integration test binaries.
+#![allow(dead_code, reason = "each test binary uses a different subset")]
 
 use std::io::{Cursor, Read, Write};
 

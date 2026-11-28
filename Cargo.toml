@@ -36,6 +36,7 @@ unsafe_op_in_unsafe_fn = "warn"
 unreachable_pub = "warn"
 
 [lints.clippy]
+allow_attributes_without_reason = "warn"
 pedantic = { level = "warn", priority = -2 }
 assert_is_empty = "allow"
 many_single_char_names = "allow"

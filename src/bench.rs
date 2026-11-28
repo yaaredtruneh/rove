@@ -396,14 +396,17 @@ fn max_rss() -> Option<i64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage writes a complete rusage into the pointer when it returns 0,
     // and only then is the value read.
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, reason = "getrusage is a libc call")]
     unsafe {
         (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0)
             .then(|| usage.assume_init().ru_maxrss)
     }
 }
 
-#[allow(clippy::print_stdout)]
+#[allow(
+    clippy::print_stdout,
+    reason = "the benchmark report is the command's output"
+)]
 fn print_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())

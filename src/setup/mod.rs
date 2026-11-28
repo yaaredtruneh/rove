@@ -538,7 +538,7 @@ mod tests {
         app.expanded.insert(home.join("Code"));
         let screen = render(&mut app, 110, 16);
         if std::env::var_os("ROVE_SHOW").is_some() {
-            #[allow(clippy::print_stdout)]
+            #[allow(clippy::print_stdout, reason = "ROVE_SHOW asks to see the screen")]
             {
                 println!("{}", screen.join("\n"));
             }

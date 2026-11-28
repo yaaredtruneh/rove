@@ -230,6 +230,15 @@ The quality gate indexes `testdata/demo-home`, runs its 80 labeled queries, and 
 any mode's score falls below `testdata/demo-home.baseline.json` or hybrid falls below the
 best single branch. Raise the baseline when search improves; never lower it to pass.
 
+`scripts/equivalence.sh [COMMIT]` proves a refactor changed nothing: it builds the
+commit (default HEAD) alongside this checkout and compares every passage, vector and
+labeled search on the demo home folder.
+
+CI (`.github/workflows/ci.yml`) runs `scripts/check.sh --full` on Apple Silicon for every
+push and pull request, and a 200,000-file stress run weekly or on demand
+(`gh workflow run CI -f files=1000000`). Notes for coding agents are in `AGENTS.md`,
+with rules in `.cursor/rules/` and workflows in `.cursor/skills/`.
+
 `scripts/stress.py --files N` builds a synthetic tree of N files, hostile on purpose
 (20,000 files in one folder, 200 levels deep, odd names, binary and oversized files,
 symlink loops, unreadable folders, `node_modules`), then measures the first index, a

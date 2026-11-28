@@ -54,7 +54,7 @@ pub fn indexing<T: Send + 'static>(
                      run `rove index` to finish."
                 );
                 // The worker can't be interrupted mid-file; what it has published stays.
-                #[allow(clippy::exit)]
+                #[allow(clippy::exit, reason = "Ctrl-C must quit now, not after the file")]
                 std::process::exit(130);
             }
         }

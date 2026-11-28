@@ -160,7 +160,7 @@ pub fn index(
         });
     }
     // SAFETY: setpriority only changes this process's scheduling priority.
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, reason = "setpriority is a libc call")]
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
@@ -271,7 +271,10 @@ pub fn status(dir: &Path) -> Result<()> {
         "roots": roots,
         "freshness": "Explicit indexing only; rerun rove index to detect changes.",
     });
-    #[allow(clippy::print_stdout)]
+    #[allow(
+        clippy::print_stdout,
+        reason = "the status report is the command's output"
+    )]
     {
         println!("{}", serde_json::to_string_pretty(&status)?);
     }

@@ -10,7 +10,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
         // SAFETY: NEON is baseline on our aarch64 targets. Each iteration loads
         // 16 elements from both slices only while those elements are in bounds.
-        #[allow(unsafe_code)]
+        #[allow(unsafe_code, reason = "NEON intrinsics")]
         unsafe {
             let (mut x0, mut x1, mut x2, mut x3) = (
                 vdupq_n_f32(0.),
@@ -80,7 +80,7 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         // SAFETY: NEON is baseline on aarch64. Loads stay within `len`. Each i16
         // product is at most 127², and pairwise accumulation into i32 cannot overflow
         // for vectors shorter than 2^16 elements.
-        #[allow(unsafe_code)]
+        #[allow(unsafe_code, reason = "NEON intrinsics")]
         unsafe {
             let (mut x0, mut x1) = (vdupq_n_s32(0), vdupq_n_s32(0));
             let mut i = 0;

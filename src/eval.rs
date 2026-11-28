@@ -127,7 +127,10 @@ pub fn run(dir: &Path, threads: usize, queries: &Path) -> Result<()> {
         .map(|(k, v)| (k, score(v.into_iter())))
         .collect();
     print_report(&suite, &outcomes, &by_mode, &by_kind);
-    #[allow(clippy::print_stdout)]
+    #[allow(
+        clippy::print_stdout,
+        reason = "the evaluation report is the command's output"
+    )]
     {
         println!(
             "{}",
