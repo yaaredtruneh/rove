@@ -36,6 +36,12 @@ pub fn extension(path: &Path) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
+/// Hidden entries and build/dependency folders are never indexed.
+pub fn skipped(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    matches!(name.as_ref(), ".git" | "node_modules" | "target") || name.starts_with('.')
+}
+
 pub fn supported(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
@@ -394,12 +400,7 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexRep
         let walker = WalkDir::new(root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                !e.path().starts_with(&data)
-                    && !matches!(name.as_ref(), ".git" | "node_modules" | "target")
-                    && !name.starts_with('.')
-            });
+            .filter_entry(|e| !e.path().starts_with(&data) && !skipped(e.file_name()));
         for entry in walker {
             let entry = entry.with_context(|| {
                 format!(
@@ -528,8 +529,9 @@ pub fn index(dir: &Path, roots: &[PathBuf], model: &mut Lazy) -> Result<IndexRep
                 Ok(None) => report.unchanged += 1,
                 Err(e) => {
                     let message = format!("{}: {e:#}", path.display());
-                    progress.clear();
-                    eprintln!("{message}");
+                    if !progress.tty {
+                        eprintln!("{message}");
+                    }
                     report.failures.push(message.clone());
                     failed.push((path, message));
                 }

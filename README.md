@@ -5,9 +5,22 @@ engine serves a thin CLI over a private Unix socket. No source files are rescann
 on a query, and no network inference or paid service is used.
 
 This is an English-first macOS prototype. It has no GUI, OCR, cloud integration,
-file watcher, or packaged installer yet.
+file watcher, or packaged release installer yet.
 
-## Try it
+## Try it on your Mac
+
+```sh
+scripts/install.sh     # builds and installs the `rove` binary into ~/.cargo/bin
+rove                   # first run: choose folders, download the model once, index, search
+```
+
+The first run suggests Documents, Desktop, and Downloads with file counts; type a
+number to toggle one, type any folder path to add it, and press Enter. Indexing shows
+progress, then search opens. Later, `rove` opens search immediately, `rove index`
+re-checks your chosen folders (unchanged files are skipped without being read), and
+`rove setup` adds folders. There is no file watcher yet: run `rove index` to pick up edits.
+
+## Try it on demo data
 
 ```sh
 scripts/demo.sh        # live search over testdata/demo-home, with preview
@@ -25,9 +38,9 @@ first-run model download. Cargo downloads open-source dependencies and the stati
 Runtime CPU/CoreML distribution at build time. Inference is explicitly configured for CPU.
 
 ```sh
-cargo install --path . --locked     # installs `rove` into ~/.cargo/bin
-rove index ~/Documents              # first run also downloads the model (~130 MB)
-rove                                # interactive search
+scripts/install.sh                  # or: cargo install --path . --locked
+rove                                # first run: choose folders, then search
+rove index ~/Projects               # or index folders explicitly
 ```
 
 One-shot searches print paths, so they compose with other tools:

@@ -6,10 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "Building Rove (only slow after a code change: up to ~2 minutes)…" >&2
-cargo build --release --locked
-rove() { "$(cargo metadata --format-version 1 --no-deps |
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release/rove" \
-  --data-dir .rove-demo --threads 4 "$@"; }
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked
+rove() { target/release/rove --data-dir .rove-demo --threads 4 "$@"; }
 
 # Reuse a model already downloaded for this checkout instead of fetching it again.
 if [[ ! -f .rove-demo/model/manifest.json && -f .rove/model/manifest.json ]]; then

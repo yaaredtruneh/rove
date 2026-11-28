@@ -45,10 +45,12 @@ enum Cmd {
         #[command(subcommand)]
         action: ModelAction,
     },
+    /// Index folders; with no paths, re-index the folders already chosen
     Index {
-        #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// Choose more folders to index
+    Setup,
     /// Run the search daemon in the foreground (normally started automatically)
     Daemon,
     /// Stop the background daemon
@@ -89,6 +91,66 @@ fn default_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME unavailable; provide --data-dir")?;
     Ok(PathBuf::from(home).join("Library/Application Support/Rove"))
 }
+fn saved_roots(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+    if !dir.join("index.sqlite3").exists() {
+        return Ok(Vec::new());
+    }
+    let conn = store::read(dir)?;
+    let mut stmt = conn.prepare("SELECT path FROM roots ORDER BY path")?;
+    let roots = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .map(|r| r.map(store::from_bytes))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(roots)
+}
+
+/// Returns false if the user chose nothing new.
+fn setup(dir: &std::path::Path, threads: usize) -> Result<bool> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?);
+    let chosen = rove::setup::choose(&home, &saved_roots(dir)?)?;
+    if chosen.is_empty() {
+        return Ok(false);
+    }
+    index(dir, &chosen, threads)?;
+    Ok(true)
+}
+
+fn index(dir: &std::path::Path, paths: &[PathBuf], threads: usize) -> Result<ingest::IndexReport> {
+    store::private_dir(dir)?;
+    let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+    for path in paths {
+        ensure!(path.is_dir(), "cannot access root {}", path.display());
+    }
+    if !dir.join("model/manifest.json").exists() {
+        eprintln!("First run: downloading the embedding model (~130 MB, once)…");
+        model::fetch(&dir.join("model"))?;
+    }
+    let mut model = model::Lazy::new(&dir.join("model"), threads)?;
+    let report = ingest::index(dir, paths, &mut model)?;
+    if io::IsTerminal::is_terminal(&io::stderr()) {
+        eprintln!(
+            "Indexed {} files: {} new or changed, {} removed, {} failed ({:.1} s).",
+            report.files_seen,
+            report.updated,
+            report.removed,
+            report.failures.len(),
+            report.elapsed_ms / 1000.
+        );
+        if !report.failures.is_empty() {
+            eprintln!(
+                "Files that failed (for example scanned PDFs without text) are still found by name. \
+                 Details: rove status"
+            );
+        }
+    } else {
+        eprintln!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    Ok(report)
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Some(Cmd::Extract { path, output }) = &cli.command {
@@ -110,37 +172,26 @@ fn run() -> Result<()> {
             eprintln!("Model ready. Next: rove index PATH...");
         }
         Some(Cmd::Index { paths }) => {
-            store::private_dir(&dir)?;
-            let _lock = daemon::FileLock::acquire(&dir.join("index.lock"))?;
-            unsafe {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-            }
-            for path in &paths {
-                ensure!(path.is_dir(), "cannot access root {}", path.display());
-            }
-            if !dir.join("model/manifest.json").exists() {
-                eprintln!("First run: downloading the embedding model (~130 MB)…");
-                model::fetch(&dir.join("model"))?;
-            }
-            let mut model = model::Lazy::new(&dir.join("model"), threads)?;
-            let report = ingest::index(&dir, &paths, &mut model)?;
-            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                eprintln!(
-                    "Indexed {} files: {} new or changed, {} removed, {} failed ({} ms).",
-                    report.files_seen,
-                    report.updated,
-                    report.removed,
-                    report.failures.len(),
-                    report.elapsed_ms.round()
-                );
+            let paths = if paths.is_empty() {
+                saved_roots(&dir)?
             } else {
-                eprintln!("{}", serde_json::to_string_pretty(&report)?);
-            }
+                paths
+            };
+            ensure!(
+                !paths.is_empty(),
+                "no folders chosen yet; run `rove setup` or `rove index PATH...`"
+            );
+            let report = index(&dir, &paths, threads)?;
             ensure!(
                 report.failures.is_empty(),
                 "{} files failed; successful changes committed; prior contents retained and marked stale",
                 report.failures.len()
             );
+        }
+        Some(Cmd::Setup) => {
+            if setup(&dir, threads)? {
+                eprintln!("Next: rove");
+            }
         }
         Some(Cmd::Daemon) => daemon::serve(&dir, threads)?,
         Some(Cmd::Stop) => {
@@ -202,6 +253,13 @@ fn run() -> Result<()> {
         Some(Cmd::Extract { .. }) => unreachable!(),
         None => {
             store::private_dir(&dir)?;
+            if cli.query.is_none()
+                && saved_roots(&dir)?.is_empty()
+                && io::IsTerminal::is_terminal(&io::stdin())
+                && !setup(&dir, threads)?
+            {
+                return Ok(());
+            }
             daemon::ensure_running(&dir, threads)?;
             let Some(query) = cli.query else {
                 return rove::tui::run(&dir, cli.limit.into());

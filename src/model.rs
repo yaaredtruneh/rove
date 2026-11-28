@@ -38,6 +38,7 @@ pub fn fetch(dir: &Path) -> Result<()> {
                 "--proto",
                 "=https",
                 "--tlsv1.2",
+                "--progress-bar",
                 "--output",
             ])
             .arg(&temp)

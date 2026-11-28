@@ -6,6 +6,7 @@ pub mod ingest;
 pub mod model;
 pub mod names;
 pub mod search;
+pub mod setup;
 pub mod snapshot;
 pub mod store;
 pub mod tui;
