@@ -26,8 +26,18 @@ opens when it finishes.
 
 Search lists files as you type, with a preview of the focused one: the whole document,
 opened at the passage that matched (marked in the margin), the query's words highlighted
-throughout. ↑/↓ move through results; the mouse wheel over the preview, Shift-↑/↓ or
-Option-↑/↓, or PgUp/PgDn scroll the document. Enter opens the file, Ctrl-O reveals it in Finder.
+throughout. Search is always hybrid (name, text and meaning together). One key per action:
+
+| Key | Action |
+|---|---|
+| ↑ / ↓ | move through results; on an empty query, walk past searches |
+| ⌥↑ / ⌥↓ (or the wheel) | scroll the preview |
+| ⏎ | open the file or app, or switch to the tab |
+| ^O | reveal in Finder |
+| esc | clear the query; on an empty query, quit |
+| ^S | change folders |
+
+Option-Backspace deletes a word, as everywhere on a Mac.
 
 Installed apps and the open tabs of running browsers (Safari, Chrome, Arc, Brave, Edge)
 are listed above the files when they match: "saf" finds Safari, "vsc" Visual Studio

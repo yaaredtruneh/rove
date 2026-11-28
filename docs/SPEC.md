@@ -342,7 +342,7 @@ positions and highlights always come from the stored extracted text, mapped onto
 rendered page. The terminal shows the stored text directly.
 
 - **Scrolling**: the preview requests the full extracted text (or a page window) on
-  demand and opens at the match; PgUp/PgDn and the mouse wheel scroll the whole document.
+  demand and opens at the match; ⌥↑/⌥↓ and the mouse wheel scroll the whole document.
 - **Fidelity**: the terminal shows extracted text (and, later, rendered pages and images
   through terminal graphics protocols). The Mac app renders the original file (PDFKit,
   Quick Look) and highlights the matched text on the actual page.
@@ -428,16 +428,23 @@ time) and runs out of process when it parses untrusted binary formats.
 `rove` with no arguments opens the TUI; `rove QUERY` prints paths for scripts. Both start
 the daemon if needed (replacing one from a different build); `rove stop` stops it.
 
+One key per action, and only actions a person needs; a new action earns a key only by
+being used often. Search is always hybrid: modes are a debugging aid (`rove --mode`),
+not a choice the person should have to make. Keys macOS takes for itself (^↑/^↓ for
+Mission Control, ^←/^→ for Spaces) are never used.
+
 | Key | Action |
 |---|---|
 | typing / paste | Search as you type; pasted text is one edit, newlines become spaces |
-| ↑ on an empty box | Walk back through search history (↑ older, ↓ newer, → keep) |
-| ↑ ↓, ^P ^N | Move through results |
-| ⏎ / ^O | Open / reveal in Finder |
-| ⇥ / ⇧⇥ | Next / previous mode: hybrid, name, text, semantic |
-| esc, ^U, ^W | Clear (esc again quits), clear, delete word |
+| ↑ ↓ | Move through results; on an empty box, walk past searches (typing keeps one) |
+| ⌥↑ ⌥↓, wheel | Scroll the preview |
+| ⏎ | Open the file or app, or switch to the tab |
+| ^O | Reveal in Finder |
+| esc | Clear; on an empty box, quit (^C also quits, unadvertised) |
+| ^S | Change folders |
+| ⌥⌫ | Delete a word |
 
-**Folders sidebar** (`^B`): a collapsible panel listing indexed roots as a tree, each
+**Folders sidebar** (planned, replacing the `^S` folder screen): a collapsible panel listing indexed roots as a tree, each
 with its state (indexed with file count, indexing with progress, failures, excluded).
 Space toggles a folder in or out of the index, `a` adds a folder, and ⏎ scopes the
 search to that folder. The footer always shows a one-line summary, e.g.
