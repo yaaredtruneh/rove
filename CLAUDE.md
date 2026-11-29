@@ -7,11 +7,11 @@ meaning, with highlighted previews. It must be fast and never wrong: a result ca
 missing (if the screen says so), but a bad result is a bug. `src/lib.rs` maps the
 modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadmap.
 
-The bar is Astral's [uv](https://github.com/astral-sh/uv),
-[ruff](https://github.com/astral-sh/ruff) and [ty](https://github.com/astral-sh/ty) for
-code, tests, CI and docs. They are too large to read whole or clone. To see how they do
-one thing, read just that file, e.g. uv's CI:
-`gh api repos/astral-sh/uv/contents/.github/workflows/ci.yml -H "Accept: application/vnd.github.raw"`.
+The quality bar is Astral's [uv](https://github.com/astral-sh/uv),
+[ruff](https://github.com/astral-sh/ruff) and [ty](https://github.com/astral-sh/ty): their
+code, tests, infrastructure and docs. For guidance or inspiration on anything, see how
+they do it. They are too large to read whole, so find the relevant files
+(`gh search code --repo astral-sh/uv "..."`) and read just those.
 
 ## Commands
 
