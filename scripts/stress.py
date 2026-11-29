@@ -88,7 +88,11 @@ def hostile(root, rng):
     (odd / "empty.txt").touch()
     (odd / "binary.txt").write_bytes(os.urandom(4096))
     (odd / "invalid utf8.md").write_bytes(b"r\xe9sum\xe9 \xff\xfe text")
-    (odd / "huge.txt").write_bytes(b"a" * (300 * 1024 * 1024 + 1))
+    # Written in pieces: a child's peak memory on Linux starts at this process's peak.
+    with (odd / "huge.txt").open("wb") as huge:
+        for _ in range(300):
+            huge.write(b"a" * 2**20)
+        huge.write(b"a")
     (odd / "fake.pdf").write_bytes(b"%PDF-1.7 not really")
     (odd / "fake.docx").write_bytes(b"PK\x03\x04 not really")
     os.symlink(odd, odd / "loop")
@@ -164,7 +168,7 @@ def main():
     a = p.parse_args()
 
     binary = ROOT / "target/release/rove"
-    model = a.model or ROOT / ".rove-demo/model"
+    model = (a.model or ROOT / ".rove-demo/model").resolve()
     if not binary.exists():
         sys.exit("build first: cargo build --release")
     if not (model / "manifest.json").exists():
