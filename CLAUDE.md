@@ -7,6 +7,10 @@ meaning, with highlighted previews. It must be fast and never wrong: a result ca
 missing (if the screen says so), but a bad result is a bug. `src/lib.rs` maps the
 modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadmap.
 
+The bar is Astral's [uv](https://github.com/astral-sh/uv),
+[ruff](https://github.com/astral-sh/ruff) and [ty](https://github.com/astral-sh/ty): when
+unsure how to write code, tests, CI or docs, do what they do.
+
 ## Commands
 
 | Command | When |
