@@ -8,7 +8,7 @@ use rove::{
 use serde_json::Value;
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::{
         fs::{PermissionsExt, symlink},
         net::UnixStream,
@@ -485,8 +485,10 @@ fn daemon_survives_bad_requests(f: &Fixture) {
         let socket = daemon::socket_path(&f.data).unwrap();
         let mut stream = UnixStream::connect(socket).unwrap();
         stream.write_all(&bytes).unwrap();
+        // One line, as clients read it: on Linux the daemon closing with an oversized
+        // request unread resets the connection after its reply, instead of ending it.
         let mut output = String::new();
-        stream.read_to_string(&mut output).unwrap();
+        BufReader::new(stream).read_line(&mut output).unwrap();
         assert!(output.contains("error"));
     }
     assert!(!query(&f.data, "Princeton", Mode::Text).results.is_empty());
