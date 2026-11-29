@@ -84,7 +84,8 @@ jobs:
             --body "@${{ github.repository_owner }} ${{ matrix.name }} failed: $RUN"
 
   stress:
-    name: stress (${{ inputs.files || '200000' }} files)
+    # A skipped job's name is shown unevaluated, so the file count goes in the step name.
+    name: stress
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 90
@@ -112,7 +113,7 @@ jobs:
           target/release/rove --data-dir ~/rove-fetch model fetch
           mv ~/rove-fetch/model ~/rove-model
 
-      - name: scripts/stress.py
+      - name: scripts/stress.py (${{ inputs.files || '200000' }} files)
         run: |
           python3 scripts/stress.py --files "${{ inputs.files || '200000' }}" \
             --model ~/rove-model > stress.json
