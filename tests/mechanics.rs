@@ -403,3 +403,16 @@ fn removing_a_folder_keeps_files_still_inside_another_chosen_folder() {
     assert_eq!(roots, 1);
     assert_eq!(store::get(&c, "generation").unwrap().as_deref(), Some("1"));
 }
+
+#[test]
+fn equal_text_scores_rank_by_file_whatever_order_files_were_indexed() {
+    let s = snapshot();
+    for order in [[1, 2, 3], [3, 2, 1]] {
+        let dir = tempfile::tempdir().unwrap();
+        let ft = FullText::open_or_create(dir.path()).unwrap();
+        let docs: Vec<(i64, &str)> = order.iter().map(|&id| (id, "telescope")).collect();
+        ft.replace(&docs, "k").unwrap();
+        let hits = search::text(&ft, &s, "telescope", &[true; 3], 1).unwrap();
+        assert_eq!(hits[0].file, 0, "indexed in order {order:?}");
+    }
+}
