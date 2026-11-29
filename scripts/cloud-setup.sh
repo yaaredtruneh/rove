@@ -4,6 +4,7 @@
 # builds Rove and indexes the demo folder. Safe to rerun: each step skips what is done.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+(source /etc/os-release && echo "Preparing Rove on $PRETTY_NAME")
 
 packages=(build-essential pkg-config libssl-dev python3 curl git)
 missing=()
