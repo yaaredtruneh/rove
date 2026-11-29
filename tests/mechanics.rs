@@ -405,10 +405,10 @@ fn removing_a_folder_keeps_files_still_inside_another_chosen_folder() {
     assert_eq!(store::get(&c, "generation").unwrap().as_deref(), Some("1"));
 }
 
-#[test]
-fn names_and_text_answer_while_the_model_loads_and_a_failed_load_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let model = dir.path().join("model");
+/// A model folder whose weights are a pipe: loading blocks until something opens it for
+/// writing, then fails the hash check. Returns the pipe.
+fn model_that_loads_until_released(dir: &Path) -> PathBuf {
+    let model = dir.join("model");
     std::fs::create_dir_all(model.join("onnx")).unwrap();
     let files = [
         "onnx/model.onnx",
@@ -420,7 +420,6 @@ fn names_and_text_answer_while_the_model_loads_and_a_failed_load_is_an_error() {
     for file in &files[1..] {
         std::fs::write(model.join(file), "").unwrap();
     }
-    // Reading the weights blocks until this test opens the pipe: the model is loading.
     let weights = model.join(files[0]);
     let made = std::process::Command::new("mkfifo")
         .arg(&weights)
@@ -433,8 +432,15 @@ fn names_and_text_answer_while_the_model_loads_and_a_failed_load_is_an_error() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
+    weights
+}
+
+#[test]
+fn names_and_text_answer_while_the_model_loads_and_a_failed_load_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let weights = model_that_loads_until_released(dir.path());
     let c = store::open(dir.path()).unwrap();
-    let identity = rove::model::identity(&model).unwrap();
+    let identity = rove::model::identity(&dir.path().join("model")).unwrap();
     store::set(&c, "model", &identity).unwrap();
     c.execute(
         "INSERT INTO files(path, display_path, ext, hash, size, modified, body, pages)
@@ -456,14 +462,21 @@ fn names_and_text_answer_while_the_model_loads_and_a_failed_load_is_an_error() {
     assert!(!response.semantic_pending);
     assert_eq!(response.results.len(), 1);
 
-    drop(
+    let release = || {
         std::fs::OpenOptions::new()
             .write(true)
             .open(&weights)
-            .unwrap(),
-    );
+            .unwrap();
+    };
+    release();
     req.mode = Mode::Hybrid;
     req.partial = false;
     let error = engine.search(&req).unwrap_err().to_string();
     assert!(error.contains("cannot load the model"), "{error}");
+    req.partial = true;
+    assert!(
+        engine.search(&req).unwrap().semantic_pending,
+        "loading again"
+    );
+    release();
 }

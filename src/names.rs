@@ -245,6 +245,12 @@ impl NameIndex {
             stem_len.len() < 1 << 30,
             "too many files for the name index"
         );
+        Self::from_terms(map, stem_len)
+    }
+
+    /// Lays out the terms of every file, and each file's stem length, in the flat form.
+    fn from_terms(map: HashMap<String, Vec<(u32, u8)>>, stem_len: Vec<u8>) -> Self {
+        let word = |n: usize| u32::try_from(n).expect("name index over 4 GiB");
         let mut entries: Vec<_> = map.into_iter().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut by_len: Vec<Vec<u32>> = Vec::new();
@@ -258,17 +264,17 @@ impl NameIndex {
             if by_len.len() <= n {
                 by_len.resize(n + 1, Vec::new());
             }
-            by_len[n].push(id as u32);
+            by_len[n].push(word(id));
             p.sort_unstable();
             p.dedup();
             vocab.extend_from_slice(t.as_bytes());
-            term_offsets.push(vocab.len() as u32);
+            term_offsets.push(word(vocab.len()));
             postings.extend(p.iter().map(|&(file, kind)| file << 2 | u32::from(kind)));
-            posting_offsets.push(postings.len() as u32);
+            posting_offsets.push(word(postings.len()));
         }
         let mut length_offsets = vec![0u32];
         for ids in &by_len {
-            length_offsets.push(length_offsets[length_offsets.len() - 1] + ids.len() as u32);
+            length_offsets.push(length_offsets[length_offsets.len() - 1] + word(ids.len()));
         }
         let mut out = Vec::new();
         let counts = [
@@ -279,7 +285,7 @@ impl NameIndex {
             vocab.len(),
         ];
         for n in counts {
-            out.extend((n as u32).to_le_bytes());
+            out.extend(word(n).to_le_bytes());
         }
         let sections = [term_offsets, posting_offsets, postings, length_offsets];
         for v in sections.iter().flatten().chain(by_len.iter().flatten()) {
@@ -299,8 +305,8 @@ impl NameIndex {
         ensure!(at.end == bytes.len(), "name index has the wrong size");
         let index = Self { bytes, at };
         let ascending = |start: usize, n: usize, last: usize| {
-            let v: Vec<usize> = (0..=n).map(|i| index.word(start, i) as usize).collect();
-            v[0] == 0 && v[n] == last && v.windows(2).all(|w| w[0] <= w[1])
+            let at = |i: usize| index.word(start, i) as usize;
+            at(0) == 0 && at(n) == last && (0..n).all(|i| at(i) <= at(i + 1))
         };
         ensure!(
             ascending(at.term_offsets, at.terms, at.end - at.vocab)

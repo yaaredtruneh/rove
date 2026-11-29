@@ -55,6 +55,8 @@ pub(super) struct App {
     pub(super) semantic_pending: bool,
     /// When to send the query again to get results by meaning.
     retry_at: Option<Instant>,
+    /// The search that asked the same query again; its answer keeps the focus.
+    retried_seq: u64,
     /// The focused result's text, and which result and passage it was loaded for.
     pub(super) document: Option<Document>,
     pub(super) document_for: Option<(PathBuf, Option<usize>)>,
@@ -81,6 +83,7 @@ impl App {
             error: None,
             semantic_pending: false,
             retry_at: None,
+            retried_seq: 0,
             document: None,
             document_for: None,
             preview_area: Rect::default(),
@@ -171,8 +174,21 @@ impl App {
                 self.latency_ms = r.timings.client_total_ms;
                 self.semantic_pending = r.semantic_pending;
                 self.retry_at = r.semantic_pending.then(|| Instant::now() + RETRY);
+                let focused = self.selected().map(|hit| hit.path.clone());
+                let on_live = self.selected_live().is_some();
                 self.results = r.results;
-                self.list.select((!self.results.is_empty()).then_some(0));
+                let kept = match focused {
+                    _ if seq != self.retried_seq => None,
+                    _ if on_live => self.list.selected(),
+                    Some(path) => self
+                        .results
+                        .iter()
+                        .position(|hit| hit.path == path)
+                        .map(|i| i + self.live_hits.len()),
+                    None => None,
+                };
+                self.list
+                    .select(kept.or((!self.results.is_empty()).then_some(0)));
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
@@ -269,11 +285,16 @@ impl App {
     /// The search to send after an edit. An empty query clears the results instead.
     pub(super) fn take_search(&mut self, now: Instant) -> Option<Job> {
         let retry = self.retry_at.is_some_and(|at| at <= now);
-        if !std::mem::take(&mut self.edited) && !retry {
+        let edited = std::mem::take(&mut self.edited);
+        if !edited && !retry {
             return None;
         }
         self.seq += 1;
-        self.status = None;
+        if edited {
+            self.status = None;
+        } else {
+            self.retried_seq = self.seq;
+        }
         self.retry_at = None;
         self.match_live();
         if self.query.trim().is_empty() {

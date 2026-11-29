@@ -255,8 +255,9 @@ row IDs); a reader that finds a different key rebuilds it from SQLite:
 
 - `text/`: Tantivy BM25 over extracted text, updated incrementally by `rove index`.
 - `snapshot.bin`: file metadata, chunk offsets, f32 vectors, int8 codes, scales, and the
-  filename index for one generation, memory-mapped by the daemon. Rewritten whole on every publish, which
-  costs O(index); append-only segments replace it with the watcher (Phase 2).
+  filename index for one generation, memory-mapped by the daemon. Rewritten whole on
+  every publish, which costs O(index); append-only segments replace it with the watcher
+  (Phase 2).
 
 The target layout:
 

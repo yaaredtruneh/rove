@@ -18,7 +18,7 @@ use crate::{
     store,
     vector::{dot, dot_i8, quantize},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::ValueEnum;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -407,7 +407,16 @@ fn excerpt_of(
 enum Embedder {
     Ready(Box<Model>),
     Loading(mpsc::Receiver<Result<Box<Model>>>),
-    Failed(String),
+}
+
+/// Loads the model on another thread.
+fn load_model(dir: &Path, threads: usize) -> Embedder {
+    let dir = dir.join("model");
+    let (loaded, loading) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = loaded.send(Model::load(&dir, threads).map(Box::new));
+    });
+    Embedder::Loading(loading)
 }
 
 /// Everything a search needs, loaded once by the daemon.
@@ -421,6 +430,8 @@ pub struct Engine {
     /// False while another process is rewriting the full-text index.
     text_current: bool,
     pub dir: PathBuf,
+    /// ONNX Runtime threads, for loading the model again after a failed load.
+    threads: usize,
 }
 
 /// What the branches found, before fusion.
@@ -433,19 +444,15 @@ impl Engine {
     /// Loads the model, the current snapshot and the full-text index from `dir`.
     pub fn load(dir: &Path, threads: usize) -> Result<Self> {
         let mut engine = Self::start(dir, threads)?;
-        ready(&mut engine.model, &engine.identity, true)?;
+        engine.wait_for_model()?;
         Ok(engine)
     }
 
     /// Maps the current snapshot and opens the full-text index, and starts loading the
     /// model on another thread, so search by name and text works in milliseconds.
     pub fn start(dir: &Path, threads: usize) -> Result<Self> {
-        let model_dir = dir.join("model");
-        let identity = model::identity(&model_dir)?;
-        let (loaded, loading) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = loaded.send(Model::load(&model_dir, threads).map(Box::new));
-        });
+        let identity = model::identity(&dir.join("model"))?;
+        let model = load_model(dir, threads);
         let conn = store::read(dir)?;
         conn.execute_batch("BEGIN")?;
         let snapshot = Snapshot::open(dir, &conn, &identity)?;
@@ -454,13 +461,14 @@ impl Engine {
         let text_current = text.sync(&conn, &crate::snapshot::key(&conn, &identity)?)?;
         conn.execute_batch("COMMIT")?;
         Ok(Self {
-            model: Embedder::Loading(loading),
+            model,
             identity,
             conn,
             snapshot,
             text,
             text_current,
             dir: dir.into(),
+            threads,
         })
     }
 
@@ -468,6 +476,9 @@ impl Engine {
     pub fn search(&mut self, req: &Request) -> Result<Response> {
         req.validate()?;
         let total = Instant::now();
+        if req.mode == Mode::Semantic || (req.mode == Mode::Hybrid && !req.partial) {
+            self.wait_for_model()?;
+        }
         // A read transaction pins metadata, full text, and the mapped generation together.
         self.conn.execute_batch("BEGIN")?;
         let outcome = self.search_pinned(req, total);
@@ -477,15 +488,26 @@ impl Engine {
         Ok(response)
     }
 
+    fn wait_for_model(&mut self) -> Result<()> {
+        let (dir, threads) = (&self.dir, self.threads);
+        ready(&mut self.model, &self.identity, true, || {
+            load_model(dir, threads)
+        })
+        .map(drop)
+    }
+
     fn search_pinned(&mut self, req: &Request, total: Instant) -> Result<Response> {
         let mut timings = Timings::default();
         let reload = Instant::now();
         self.refresh()?;
         timings.reload_ms = elapsed_ms(reload);
+        let (dir, threads) = (&self.dir, self.threads);
         let model = match req.mode {
             Mode::Name | Mode::Text => None,
-            Mode::Hybrid if req.partial => ready(&mut self.model, &self.identity, false)?,
-            Mode::Hybrid | Mode::Semantic => ready(&mut self.model, &self.identity, true)?,
+            // A complete answer already waited for the model, before the transaction.
+            Mode::Hybrid | Mode::Semantic => ready(&mut self.model, &self.identity, false, || {
+                load_model(dir, threads)
+            })?,
         };
         let semantic_pending = req.mode == Mode::Hybrid && model.is_none();
         let s = &self.snapshot;
@@ -530,9 +552,15 @@ impl Engine {
     }
 }
 
-/// The model once it has loaded, waiting for it if `wait`; a failed load is an
-/// error for every search that needs it.
-fn ready<'a>(model: &'a mut Embedder, identity: &str, wait: bool) -> Result<Option<&'a mut Model>> {
+/// The model once it has loaded, waiting for it if `wait`. A failed load is an error
+/// for the search that finds it, and loading starts over (`restart`), so fixing the
+/// model files needs no daemon restart.
+fn ready<'a>(
+    model: &'a mut Embedder,
+    identity: &str,
+    wait: bool,
+    restart: impl FnOnce() -> Embedder,
+) -> Result<Option<&'a mut Model>> {
     if let Embedder::Loading(loading) = model {
         let loaded = if wait {
             loading
@@ -544,15 +572,20 @@ fn ready<'a>(model: &'a mut Embedder, identity: &str, wait: bool) -> Result<Opti
                 other => other.map_err(|_| anyhow!("the model loader stopped")),
             }
         };
-        *model = match loaded.and_then(|m| m) {
-            Ok(m) if m.identity == identity => Embedder::Ready(m),
-            Ok(_) => Embedder::Failed("model changed while loading".into()),
-            Err(e) => Embedder::Failed(format!("cannot load the model: {e:#}")),
-        };
+        match loaded.and_then(|m| m) {
+            Ok(m) if m.identity == identity => *model = Embedder::Ready(m),
+            Ok(_) => {
+                *model = restart();
+                bail!("the model changed while loading; try again");
+            }
+            Err(e) => {
+                *model = restart();
+                bail!("cannot load the model: {e:#}");
+            }
+        }
     }
     match model {
         Embedder::Ready(m) => Ok(Some(m)),
-        Embedder::Failed(e) => Err(anyhow!("{e}")),
         Embedder::Loading(_) => unreachable!("resolved above"),
     }
 }

@@ -149,8 +149,10 @@ fn stamp(dir: &Path, files: &[&str], manifest: &[u8], now: SystemTime) -> Result
     let settled = now.duration_since(UNIX_EPOCH)?.saturating_sub(SETTLED);
     for file in files {
         let m = fs::metadata(dir.join(file))?;
-        let changed = Duration::new(m.ctime().try_into()?, m.ctime_nsec().try_into()?);
-        if changed >= settled {
+        let (Ok(secs), Ok(nanos)) = (m.ctime().try_into(), m.ctime_nsec().try_into()) else {
+            return Ok(None);
+        };
+        if Duration::new(secs, nanos) >= settled {
             return Ok(None);
         }
         write!(

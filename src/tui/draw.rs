@@ -360,7 +360,7 @@ mod tests {
     use super::*;
     use crate::tui::app::tests::{app, press, typed};
     use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn civil_dates() {
@@ -449,6 +449,53 @@ mod tests {
         app.semantic_pending = false;
         let rows = screen(&mut app);
         assert!(rows[2].contains("0 results · 3 ms ╯"), "{}", rows[2]);
+    }
+
+    fn hit(path: &str) -> Hit {
+        serde_json::from_value(serde_json::json!({
+            "path": path, "excerpt": null, "excerpt_truncated": false,
+            "start_byte": null, "end_byte": null, "page": null, "page_end": null,
+            "size": 10, "modified_unix_ms": 0, "content_hash": "", "stale": false,
+            "matched_by": ["name"],
+        }))
+        .unwrap()
+    }
+
+    fn answer(paths: &[&str], semantic_pending: bool) -> crate::search::Response {
+        crate::search::Response {
+            version: 1,
+            generation: 1,
+            results: paths.iter().map(|p| hit(p)).collect(),
+            timings: crate::search::Timings::default(),
+            semantic_pending,
+        }
+    }
+
+    #[test]
+    fn the_answer_once_the_model_loads_keeps_the_focus_on_the_same_file() {
+        let mut app = app();
+        typed(&mut app, "lease");
+        let (seq, _) = app.take_search(Instant::now()).unwrap();
+        app.receive(seq, Ok(answer(&["/a/lease.txt", "/a/rent.txt"], true)));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let focused = |rows: &[String]| rows.iter().find(|r| r.contains('▌')).cloned();
+        assert!(focused(&screen(&mut app)).unwrap().contains("rent.txt"));
+
+        let (seq, _) = app
+            .take_search(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let reordered = ["/a/tenancy.pdf", "/a/lease.txt", "/a/rent.txt"];
+        app.receive(seq, Ok(answer(&reordered, false)));
+        let rows = screen(&mut app);
+        assert!(focused(&rows).unwrap().contains("rent.txt"), "{rows:#?}");
+
+        typed(&mut app, "s");
+        let (seq, _) = app.take_search(Instant::now()).unwrap();
+        app.receive(seq, Ok(answer(&reordered, false)));
+        assert!(
+            focused(&screen(&mut app)).unwrap().contains("tenancy.pdf"),
+            "a new query"
+        );
     }
 
     #[test]
