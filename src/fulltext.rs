@@ -8,12 +8,14 @@ use crate::{search::is_stopword, snapshot::Snapshot};
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use std::{
+    cmp::Reverse,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tantivy::{
-    DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term,
+    DocAddress, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SegmentReader,
+    TantivyDocument, Term,
     collector::{FilterCollector, TopDocs},
     directory::MmapDirectory,
     query::{BooleanQuery, Occur, PhraseQuery, Query, TermQuery},
@@ -27,6 +29,9 @@ use tantivy::{
 const FORMAT: &str = "text-v2";
 const TOKENIZER: &str = "rove";
 const WRITER_MEMORY: usize = 64 * 1024 * 1024;
+
+/// A BM25 score with the file id that breaks ties, and where the document is.
+type Ranked = ((Score, Reverse<Option<u64>>), DocAddress);
 
 pub struct FullText {
     index: Index,
@@ -222,7 +227,8 @@ impl FullText {
                 .collect(),
         )))
     }
-    /// Top `k` files by BM25 among `allowed`, as (file index, score).
+    /// Top `k` files by BM25 among `allowed`, as (file index, score); equal scores in
+    /// file id order.
     pub fn search(
         &self,
         s: &Snapshot,
@@ -234,8 +240,15 @@ impl FullText {
             return Ok(Vec::new());
         };
         let searcher = self.reader.searcher();
-        let top = TopDocs::with_limit(k).order_by_score();
-        let hits: Vec<(f32, DocAddress)> = if allowed.iter().all(|&a| a) {
+        // Equal scores rank by file id: left to Tantivy they would rank by where the
+        // indexing threads happened to put each document.
+        let top = TopDocs::with_limit(k).tweak_score(|segment: &SegmentReader| {
+            let ids = segment.fast_fields().u64("id").ok();
+            move |doc: DocId, score: Score| {
+                (score, Reverse(ids.as_ref().and_then(|c| c.first(doc))))
+            }
+        });
+        let hits: Vec<Ranked> = if allowed.iter().all(|&a| a) {
             searcher.search(&q, &top)?
         } else {
             let max = s.files.iter().map(|f| f.id).max().unwrap_or(0).max(0) as usize;
@@ -248,12 +261,8 @@ impl FullText {
             searcher.search(&q, &FilterCollector::new("id".into(), filter, top))?
         };
         let mut result = Vec::with_capacity(hits.len());
-        for (score, addr) in hits {
-            let ids = searcher
-                .segment_reader(addr.segment_ord)
-                .fast_fields()
-                .u64("id")?;
-            let Some(id) = ids.first(addr.doc_id) else {
+        for ((score, Reverse(id)), _) in hits {
+            let Some(id) = id else {
                 bail!("full-text document without id");
             };
             if let Some(&i) = s.ids.get(&(id as i64))
