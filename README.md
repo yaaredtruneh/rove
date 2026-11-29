@@ -254,6 +254,14 @@ embedding at about 30 ms per passage on two threads; a reindex with no changes t
 first: a run that pushes the Mac into swap measures the swap, not Rove. A larger run
 needs a bigger Mac or a Linux server.
 
+`scripts/home.py --files N` measures what a person feels instead, on a tree shaped like
+a home folder: photos and music, code projects, and real PDF, DOCX, Markdown and text
+documents (about a third of the files have contents). It reports how long until a file
+is findable by name during the first index, how long the index takes, the first
+searches after a daemon restart, warm latency per mode, memory, and index size. On a
+4-core Linux VM, 50,000 files (37,765 passages) took 27 minutes to index, with nothing
+findable by name until the end.
+
 ## Reproducible benchmarks
 
 The real-model test (`scripts/check.sh --full`) uses only a prepared local model and
