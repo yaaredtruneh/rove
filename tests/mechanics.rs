@@ -85,6 +85,7 @@ fn request() -> Request {
         limit: 1,
         directory: Some("/docs".into()),
         file_type: Some("pdf".into()),
+        partial: false,
     }
 }
 #[test]
@@ -402,4 +403,67 @@ fn removing_a_folder_keeps_files_still_inside_another_chosen_folder() {
         .unwrap();
     assert_eq!(roots, 1);
     assert_eq!(store::get(&c, "generation").unwrap().as_deref(), Some("1"));
+}
+
+#[test]
+fn names_and_text_answer_while_the_model_loads_and_a_failed_load_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    std::fs::create_dir_all(model.join("onnx")).unwrap();
+    let files = [
+        "onnx/model.onnx",
+        "tokenizer.json",
+        "config.json",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+    ];
+    for file in &files[1..] {
+        std::fs::write(model.join(file), "").unwrap();
+    }
+    // Reading the weights blocks until this test opens the pipe: the model is loading.
+    let weights = model.join(files[0]);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&weights)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let manifest: std::collections::BTreeMap<_, _> = files.iter().map(|f| (*f, "0")).collect();
+    std::fs::write(
+        model.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let c = store::open(dir.path()).unwrap();
+    let identity = rove::model::identity(&model).unwrap();
+    store::set(&c, "model", &identity).unwrap();
+    c.execute(
+        "INSERT INTO files(path, display_path, ext, hash, size, modified, body, pages)
+         VALUES(?1, ?2, 'txt', 'h', 1, 1, 'rent is due monthly', '[]')",
+        rusqlite::params![b"/home/lease.txt", "/home/lease.txt"],
+    )
+    .unwrap();
+    drop(c);
+
+    let mut engine = search::Engine::start(dir.path(), 1).unwrap();
+    let mut req = request();
+    (req.query, req.directory, req.file_type, req.partial) = ("lease".into(), None, None, true);
+    let response = engine.search(&req).unwrap();
+    assert!(response.semantic_pending);
+    assert_eq!(response.results[0].path, PathBuf::from("/home/lease.txt"));
+    req.mode = Mode::Text;
+    req.query = "monthly rent".into();
+    let response = engine.search(&req).unwrap();
+    assert!(!response.semantic_pending);
+    assert_eq!(response.results.len(), 1);
+
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&weights)
+            .unwrap(),
+    );
+    req.mode = Mode::Hybrid;
+    req.partial = false;
+    let error = engine.search(&req).unwrap_err().to_string();
+    assert!(error.contains("cannot load the model"), "{error}");
 }

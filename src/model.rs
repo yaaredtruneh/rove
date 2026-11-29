@@ -1,7 +1,8 @@
 //! The embedding model: BAAI bge-small-en-v1.5, run locally with ONNX Runtime.
 //!
 //! The model files are downloaded once from a pinned revision and verified against a
-//! manifest of their BLAKE3 hashes on every load. The manifest's hash, together with
+//! manifest of their BLAKE3 hashes; a load hashes them again whenever their size,
+//! times or inode changed since the last check. The manifest's hash, together with
 //! [`CONFIG`], is the model's identity: an index records the identity it was built
 //! with, and refuses to mix vectors from another model or chunker.
 
@@ -11,7 +12,14 @@ use fastembed::{
     AutoDevicePolicy, InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles,
     UserDefinedEmbeddingModel,
 };
-use std::{fs, path::Path, process::Command};
+use std::{
+    fmt::Write,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// The Hugging Face commit the model files are downloaded from.
 pub const REVISION: &str = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a";
@@ -23,6 +31,11 @@ pub const CONFIG: &str =
     "bge-small-en-v1.5:5c38ec7c405ec4b44b94cc5a9bb96e735b38267a:cls:l2:384:chunk-v1-300-40";
 /// bge's instruction for queries; passages are embedded without it.
 pub const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+/// Written next to the manifest once every file matched it.
+const STAMP: &str = "verified";
+/// File times come from a coarse clock, so a write right after a check can leave them
+/// unchanged; files changed more recently than this are hashed on every load.
+const SETTLED: Duration = Duration::from_secs(2);
 const FILES: &[&str] = &[
     "onnx/model.onnx",
     "tokenizer.json",
@@ -98,12 +111,10 @@ pub struct Lazy {
 impl Lazy {
     /// Reads only the manifest, which is enough to know the identity.
     pub fn new(dir: &Path, threads: usize) -> Result<Self> {
-        let manifest = fs::read(dir.join("manifest.json"))
-            .context("model unavailable; run `rove model fetch` first")?;
         Ok(Self {
             dir: dir.to_owned(),
             threads,
-            identity: identity(&manifest),
+            identity: identity(dir)?,
             model: None,
         })
     }
@@ -121,8 +132,68 @@ impl Lazy {
         self.model.as_mut().context("model not loaded")
     }
 }
-fn identity(manifest: &[u8]) -> String {
+/// The identity of the model in `dir`, from its manifest alone.
+pub fn identity(dir: &Path) -> Result<String> {
+    let manifest = fs::read(dir.join("manifest.json"))
+        .context("model unavailable; run `rove model fetch` first")?;
+    Ok(manifest_identity(&manifest))
+}
+fn manifest_identity(manifest: &[u8]) -> String {
     format!("{CONFIG}:{}", blake3::hash(manifest).to_hex())
+}
+
+/// What a file's contents can't change without changing: any write updates the change
+/// time, which no program can set back. `None` while a file changed too recently.
+fn stamp(dir: &Path, files: &[&str], manifest: &[u8], now: SystemTime) -> Result<Option<String>> {
+    let mut stamp = blake3::hash(manifest).to_hex().to_string();
+    let settled = now.duration_since(UNIX_EPOCH)?.saturating_sub(SETTLED);
+    for file in files {
+        let m = fs::metadata(dir.join(file))?;
+        let changed = Duration::new(m.ctime().try_into()?, m.ctime_nsec().try_into()?);
+        if changed >= settled {
+            return Ok(None);
+        }
+        write!(
+            stamp,
+            "\n{file} {} {} {} {}.{} {}.{}",
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        )?;
+    }
+    Ok(Some(stamp))
+}
+
+/// Checks `files` against the manifest's hashes, unless they are untouched since the
+/// last check. The stamp is taken before hashing, so a write during the check still
+/// forces the next one.
+fn verify(dir: &Path, files: &[&str], manifest: &[u8], now: SystemTime) -> Result<()> {
+    let stamp = stamp(dir, files, manifest, now)?;
+    if let Some(stamp) = &stamp
+        && fs::read_to_string(dir.join(STAMP)).is_ok_and(|s| s == *stamp)
+    {
+        return Ok(());
+    }
+    let hashes: std::collections::BTreeMap<String, String> = serde_json::from_slice(manifest)?;
+    for file in files {
+        let expected = hashes.get(*file).context("incomplete model manifest")?;
+        ensure!(
+            *expected
+                == blake3::hash(&fs::read(dir.join(file))?)
+                    .to_hex()
+                    .to_string(),
+            "model file changed: {file}; fetch a clean model directory"
+        );
+    }
+    // A read-only model folder is verified on every load instead.
+    if let Some(stamp) = stamp {
+        let _ = fs::write(dir.join(STAMP), stamp);
+    }
+    Ok(())
 }
 
 impl Model {
@@ -133,17 +204,7 @@ impl Model {
         tokenizers::utils::parallelism::set_parallelism(false);
         let manifest = fs::read(dir.join("manifest.json"))
             .context("model unavailable; run `rove model fetch` first")?;
-        let hashes: std::collections::BTreeMap<String, String> = serde_json::from_slice(&manifest)?;
-        for file in FILES {
-            let expected = hashes.get(*file).context("incomplete model manifest")?;
-            ensure!(
-                *expected
-                    == blake3::hash(&fs::read(dir.join(file))?)
-                        .to_hex()
-                        .to_string(),
-                "model file changed: {file}; fetch a clean model directory"
-            );
-        }
+        verify(dir, FILES, &manifest, SystemTime::now())?;
         let files = TokenizerFiles {
             tokenizer_file: fs::read(dir.join("tokenizer.json"))?,
             config_file: fs::read(dir.join("config.json"))?,
@@ -162,7 +223,7 @@ impl Model {
         Ok(Self {
             chunker: Chunker::new(&inner.tokenizer)?,
             inner,
-            identity: identity(&manifest),
+            identity: manifest_identity(&manifest),
         })
     }
 
@@ -194,5 +255,46 @@ impl Model {
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         ensure!(tokens.len() < 512, "query exceeds model token limit");
         Ok(self.documents(&[text])?.remove(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_folder() -> (tempfile::TempDir, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("weights"), "original").unwrap();
+        let hash = blake3::hash(b"original").to_hex().to_string();
+        let manifest = serde_json::to_vec(&serde_json::json!({ "weights": hash })).unwrap();
+        (dir, manifest)
+    }
+
+    #[test]
+    fn a_model_file_rewritten_right_after_its_check_is_still_caught() {
+        let (dir, manifest) = model_folder();
+        verify(dir.path(), &["weights"], &manifest, SystemTime::now()).unwrap();
+        assert!(
+            !dir.path().join(STAMP).exists(),
+            "too recent to trust its times"
+        );
+        fs::write(dir.path().join("weights"), "tampered").unwrap();
+        let error = verify(dir.path(), &["weights"], &manifest, SystemTime::now()).unwrap_err();
+        assert!(error.to_string().contains("model file changed"), "{error}");
+    }
+
+    #[test]
+    fn a_settled_model_is_hashed_once_and_a_replaced_file_is_caught() {
+        let (dir, manifest) = model_folder();
+        let later = SystemTime::now() + SETTLED * 2;
+        verify(dir.path(), &["weights"], &manifest, later).unwrap();
+        assert!(dir.path().join(STAMP).exists());
+        verify(dir.path(), &["weights"], &manifest, later).unwrap();
+
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, "tampered").unwrap();
+        fs::rename(replacement, dir.path().join("weights")).unwrap();
+        let error = verify(dir.path(), &["weights"], &manifest, later).unwrap_err();
+        assert!(error.to_string().contains("model file changed"), "{error}");
     }
 }

@@ -204,17 +204,21 @@ active daemon request bounds concurrent inference; slow clients have read/write 
 - Runtime: fastembed 7.6.1 / ONNX Runtime via ort 2.0.0-rc.15, CLS pooling, normalized
   384-dimensional vectors. The documented retrieval instruction is added exactly once
   to queries and never to passages. No result cache is used.
-- Local model files are checksummed on load. Identity includes model file hashes,
+- Local model files are checked against their BLAKE3 manifest; a load hashes them again
+  only when a file's size, times or inode changed since the last check. Identity includes
+  model file hashes,
   pooling, dimensions, normalization, and chunker version. Incompatible indexes fail
   clearly; use a fresh data directory and rebuild. No vectors from different models mix.
 - SQLite (`index.sqlite3`) is the source of truth: metadata, extracted text, and vectors.
   Two indexes are derived from it and rebuilt automatically when they do not match the
   current generation: `text/` (Tantivy BM25) and `snapshot.bin` (file metadata, chunk
-  offsets, float32 vectors, int8 codes). The daemon memory-maps `snapshot.bin` instead of
-  copying vectors onto its heap, and never loads document text: excerpts read the
-  returned files' text from SQLite. At 171k files / 248k chunks the daemon's physical
+  offsets, float32 vectors, int8 codes, and the filename index). The daemon memory-maps
+  `snapshot.bin` instead of copying it onto its heap, and never loads document text:
+  excerpts read the returned files' text from SQLite. At 171k files / 248k chunks the daemon's physical
   footprint is about 290 MB (842 MB before memory-mapping), plus reclaimable mapped pages.
-  ARM64 scans use NEON. Cold startup differs from warm CLI latency. The local socket
+  ARM64 scans use NEON. A starting daemon answers by name and text in about 0.1 s and
+  loads the model on another thread; until then the search screen says results by
+  meaning are still loading, and the command line waits for them. The local socket
   directory is private and peers must have the current UID.
 
 ## Checks

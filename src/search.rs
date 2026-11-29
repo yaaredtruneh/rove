@@ -13,7 +13,7 @@ pub use crate::snapshot::{File, Passage, Snapshot};
 use crate::{
     chunk, elapsed_ms, excerpt,
     fulltext::FullText,
-    model::{DIM, Model},
+    model::{self, DIM, Model},
     names::words,
     store,
     vector::{dot, dot_i8, quantize},
@@ -26,6 +26,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
     path::{Path, PathBuf},
+    sync::mpsc,
     thread::{Scope, ScopedJoinHandle},
     time::Instant,
 };
@@ -59,6 +60,10 @@ pub struct Request {
     pub directory: Option<PathBuf>,
     /// Only files with this extension (lowercase, no dot).
     pub file_type: Option<String>,
+    /// In hybrid mode, answer by name and text while the model is still loading
+    /// instead of waiting for it; the response says so with `semantic_pending`.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl Request {
@@ -148,6 +153,9 @@ pub struct Response {
     pub generation: u64,
     pub results: Vec<Hit>,
     pub timings: Timings,
+    /// The model was still loading, so results come from names and text only.
+    #[serde(default)]
+    pub semantic_pending: bool,
 }
 
 /// A ranked file from one branch.
@@ -394,9 +402,19 @@ fn excerpt_of(
     Ok(excerpt::range(&body, &ranges, terms, &scores).map(|(a, b)| (a, b, body[a..b].to_owned())))
 }
 
+/// The embedding model, which loads on another thread while search by name and text
+/// already works.
+enum Embedder {
+    Ready(Box<Model>),
+    Loading(mpsc::Receiver<Result<Box<Model>>>),
+    Failed(String),
+}
+
 /// Everything a search needs, loaded once by the daemon.
 pub struct Engine {
-    pub model: Model,
+    model: Embedder,
+    /// The model's identity, from its manifest; known before the model loads.
+    identity: String,
     pub conn: Connection,
     pub snapshot: Snapshot,
     pub text: FullText,
@@ -414,15 +432,30 @@ struct Ranked<'a> {
 impl Engine {
     /// Loads the model, the current snapshot and the full-text index from `dir`.
     pub fn load(dir: &Path, threads: usize) -> Result<Self> {
-        let model = Model::load(&dir.join("model"), threads)?;
+        let mut engine = Self::start(dir, threads)?;
+        ready(&mut engine.model, &engine.identity, true)?;
+        Ok(engine)
+    }
+
+    /// Maps the current snapshot and opens the full-text index, and starts loading the
+    /// model on another thread, so search by name and text works in milliseconds.
+    pub fn start(dir: &Path, threads: usize) -> Result<Self> {
+        let model_dir = dir.join("model");
+        let identity = model::identity(&model_dir)?;
+        let (loaded, loading) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = loaded.send(Model::load(&model_dir, threads).map(Box::new));
+        });
         let conn = store::read(dir)?;
         conn.execute_batch("BEGIN")?;
-        let snapshot = Snapshot::open(dir, &conn, &model.identity)?;
+        let snapshot = Snapshot::open(dir, &conn, &identity)?;
+        snapshot.warm();
         let text = FullText::open_or_create(dir)?;
-        let text_current = text.sync(&conn, &crate::snapshot::key(&conn, &model.identity)?)?;
+        let text_current = text.sync(&conn, &crate::snapshot::key(&conn, &identity)?)?;
         conn.execute_batch("COMMIT")?;
         Ok(Self {
-            model,
+            model: Embedder::Loading(loading),
+            identity,
             conn,
             snapshot,
             text,
@@ -449,18 +482,16 @@ impl Engine {
         let reload = Instant::now();
         self.refresh()?;
         timings.reload_ms = elapsed_ms(reload);
+        let model = match req.mode {
+            Mode::Name | Mode::Text => None,
+            Mode::Hybrid if req.partial => ready(&mut self.model, &self.identity, false)?,
+            Mode::Hybrid | Mode::Semantic => ready(&mut self.model, &self.identity, true)?,
+        };
+        let semantic_pending = req.mode == Mode::Hybrid && model.is_none();
         let s = &self.snapshot;
         let allowed = s.allowed(req);
         let k = (req.limit * 5).max(50).min(s.files.len().max(1));
-        let ranked = rank(
-            &mut self.model,
-            &self.text,
-            s,
-            req,
-            &allowed,
-            k,
-            &mut timings,
-        )?;
+        let ranked = rank(model, &self.text, s, req, &allowed, k, &mut timings)?;
         let merge = Instant::now();
         let terms = excerpt::query_terms(&req.query);
         let excerpt =
@@ -479,6 +510,7 @@ impl Engine {
             generation: s.generation,
             results,
             timings,
+            semantic_pending,
         })
     }
 
@@ -486,20 +518,48 @@ impl Engine {
     /// was being rewritten last time.
     fn refresh(&mut self) -> Result<()> {
         if store::generation(&self.conn)? != self.snapshot.generation {
-            self.snapshot = Snapshot::open(&self.dir, &self.conn, &self.model.identity)?;
+            self.snapshot = Snapshot::open(&self.dir, &self.conn, &self.identity)?;
+            self.snapshot.warm();
             self.text_current = false;
         }
         if !self.text_current {
-            let key = crate::snapshot::key(&self.conn, &self.model.identity)?;
+            let key = crate::snapshot::key(&self.conn, &self.identity)?;
             self.text_current = self.text.sync(&self.conn, &key)?;
         }
         Ok(())
     }
 }
 
+/// The model once it has loaded, waiting for it if `wait`; a failed load is an
+/// error for every search that needs it.
+fn ready<'a>(model: &'a mut Embedder, identity: &str, wait: bool) -> Result<Option<&'a mut Model>> {
+    if let Embedder::Loading(loading) = model {
+        let loaded = if wait {
+            loading
+                .recv()
+                .map_err(|_| anyhow!("the model loader stopped"))
+        } else {
+            match loading.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                other => other.map_err(|_| anyhow!("the model loader stopped")),
+            }
+        };
+        *model = match loaded.and_then(|m| m) {
+            Ok(m) if m.identity == identity => Embedder::Ready(m),
+            Ok(_) => Embedder::Failed("model changed while loading".into()),
+            Err(e) => Embedder::Failed(format!("cannot load the model: {e:#}")),
+        };
+    }
+    match model {
+        Embedder::Ready(m) => Ok(Some(m)),
+        Embedder::Failed(e) => Err(anyhow!("{e}")),
+        Embedder::Loading(_) => unreachable!("resolved above"),
+    }
+}
+
 /// Runs the branches `req.mode` asks for, in parallel, recording their timings.
 fn rank<'a>(
-    model: &'a mut Model,
+    model: Option<&'a mut Model>,
     ft: &'a FullText,
     s: &'a Snapshot,
     req: &'a Request,
@@ -513,7 +573,7 @@ fn rank<'a>(
             .then(|| timed(scope, move || Ok(names(s, &req.query, allowed, k))));
         let text = wants(&[Mode::Text, Mode::Hybrid])
             .then(|| timed(scope, move || text(ft, s, &req.query, allowed, k)));
-        let semantic = wants(&[Mode::Semantic, Mode::Hybrid]).then(|| {
+        let semantic = model.map(|model| {
             scope.spawn(move || -> Result<_> {
                 let t = Instant::now();
                 let q = model.query(&req.query)?;

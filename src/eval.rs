@@ -161,6 +161,7 @@ fn outcome(
         limit: DEPTH,
         directory: Some(root.to_path_buf()),
         file_type: None,
+        partial: false,
     })?;
     let paths: Vec<_> = response.results.iter().map(|h| relative(h, root)).collect();
     let position = paths.iter().position(|p| label.expected.contains(p));

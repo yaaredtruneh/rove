@@ -4,7 +4,8 @@
 
 #![allow(
     unsafe_code,
-    reason = "peer credentials and resource usage are libc calls; each has a SAFETY comment"
+    reason = "peer credentials, resource usage and malloc settings are libc calls; each has a \
+              SAFETY comment"
 )]
 
 use std::{
@@ -122,6 +123,18 @@ pub fn reveal(path: &Path) -> Command {
         open(path.parent().unwrap_or(path))
     }
 }
+
+/// Caps glibc's malloc at two arenas. Each search runs its branches on new threads, and
+/// glibc would otherwise keep a growing arena per thread, adding ~50 MB to an idle
+/// daemon. macOS malloc has no per-thread arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn limit_malloc_arenas() {
+    // SAFETY: mallopt only changes allocator settings; it runs before any search thread.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn limit_malloc_arenas() {}
 
 /// Peak resident memory of this process, in bytes.
 pub fn max_rss_bytes() -> Option<i64> {

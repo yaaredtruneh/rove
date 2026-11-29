@@ -184,6 +184,7 @@ fn search_once(cli: Cli, dir: &Path, threads: usize) -> Result<()> {
         file_type: cli
             .file_type
             .map(|s| s.trim_start_matches('.').to_lowercase()),
+        partial: false,
     };
     let output = match (cli.json, cli.print0) {
         (true, _) => Output::Json,
