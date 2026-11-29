@@ -6,9 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 docker info >/dev/null 2>&1 || { echo "Docker is not running; start Docker Desktop" >&2; exit 1; }
 binstall=https://raw.githubusercontent.com/cargo-bins/cargo-binstall/v1.29.0/install-from-binstall-release.sh
-# UTF-8, so the line-length check counts characters rather than bytes.
 exec docker run --rm -v "$PWD":/work -w /work -v rove-linux-cargo:/usr/local/cargo \
-  -e CARGO_TARGET_DIR=/work/target-linux -e LC_ALL=C.UTF-8 -e BINSTALL="$binstall" \
+  -e CARGO_TARGET_DIR=/work/target-linux -e BINSTALL="$binstall" \
   -e BINSTALL_VERSION=1.29.0 \
   rust:1 bash -c '
     set -euo pipefail

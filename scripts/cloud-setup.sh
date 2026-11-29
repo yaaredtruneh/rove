@@ -11,23 +11,24 @@ for package in "${packages[@]}"; do
   dpkg -s "$package" >/dev/null 2>&1 || missing+=("$package")
 done
 if ((${#missing[@]})); then
-  sudo=$( ((EUID == 0)) || echo sudo)
+  # -n: fail at once rather than wait for a password nobody will type.
+  sudo=$( ((EUID == 0)) || echo "sudo -n")
   $sudo apt-get update -qq
-  $sudo apt-get install -y -qq "${missing[@]}"
+  $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
 fi
 
 if ! command -v rustup >/dev/null; then
-  curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+  curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 fi
-source "$HOME/.cargo/env"
-rustup component add clippy rustfmt
+if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
+rustup toolchain install stable --profile minimal --component clippy,rustfmt
+rustup default stable
 
 binstall=https://raw.githubusercontent.com/cargo-bins/cargo-binstall/v1.29.0/install-from-binstall-release.sh
 command -v cargo-binstall >/dev/null || curl -LsSf "$binstall" | BINSTALL_VERSION=1.29.0 bash
 cargo binstall -y --locked cargo-nextest typos-cli cargo-deny cargo-shear
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 
-cargo build --release --locked
-rove() { target/release/rove --data-dir .rove-demo "$@"; }
-[[ -f .rove-demo/model/manifest.json ]] || rove model fetch
-rove index testdata/demo-home
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked
+# Downloads the model into .rove-demo/model first, where `check.sh --full` finds it.
+target/release/rove --data-dir .rove-demo index testdata/demo-home
