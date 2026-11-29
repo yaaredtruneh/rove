@@ -14,10 +14,7 @@ description: Takes an approved plan to a merged pull request - implement, one ve
 3. **Open the pull request.** Commit (message as `AGENTS.md` describes under Done
    means), push the branch, and run `gh pr create --fill`.
 4. **Merge.** If `CLAUDE.md` says pull requests merge automatically, run
-   `gh pr merge --auto --squash --body "<message>"`, unless the pull request changes the
-   checks themselves (see Never in `AGENTS.md`); then leave it for the user and say so.
-   The message is the whole change's commit message as Done means describes, with no
-   `Co-authored-by` lines: without `--body`, GitHub credits other commit authors (such
-   as Cursor Agent) on `main`, and `main` is authored by the user alone.
+   `gh pr merge --auto --squash`, unless the pull request changes the checks themselves
+   (see Never in `AGENTS.md`); then leave it for the user and say so.
 5. **Watch CI** with `gh pr checks --watch`. If it fails, fix and push, at most three
    times; then stop and report what you tried.
