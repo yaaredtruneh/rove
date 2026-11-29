@@ -56,6 +56,6 @@ straight through.
 - [x] Connect the repository to Cursor (cloud agents and `@cursor` comments); give the
       Cursor GitHub app only the repositories you set up this way.
 - [x] Make Rove build on Linux, where cloud agents run; CI checks both systems.
-- [ ] Cursor dashboard → Cloud Agents → create the environment for this repository from
+- [x] Cursor dashboard → Cloud Agents → create the environment for this repository from
       its `.cursor/environment.json`, and wait for the first build to succeed: it runs
       `scripts/cloud-setup.sh` (toolchain, check tools, the model, the demo index).

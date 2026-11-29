@@ -28,7 +28,7 @@ rustup default stable
 binstall=https://raw.githubusercontent.com/cargo-bins/cargo-binstall/v1.29.0/install-from-binstall-release.sh
 command -v cargo-binstall >/dev/null || curl -LsSf "$binstall" | BINSTALL_VERSION=1.29.0 bash
 cargo binstall -y --locked cargo-nextest typos-cli cargo-deny cargo-shear
-command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/0.13.10/install.sh | sh
 
 CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked
 # Downloads the model into .rove-demo/model first, where `check.sh --full` finds it.
