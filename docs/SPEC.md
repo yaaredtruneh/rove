@@ -28,8 +28,18 @@ semantics, web results, actions/plugins.
 | Name search coverage | Whole home + /Applications within 60 s of install | Tier 0 |
 | Hybrid quality | ≥ best single branch on every eval corpus | Hard gate in CI |
 
-Current baseline (TREC-COVID, 171k files, 247k chunks, socket p50): name 69 ms, text 58 ms,
-semantic 20 ms, hybrid 73 ms; cold start 12.9 s. Hybrid nDCG@10 0.73 vs semantic 0.78.
+Current baseline (2026-11-29, Linux VM, 4-core Xeon Sapphire Rapids, 16 GB, 2 threads):
+
+- TREC-COVID, 171k files, 248k chunks, socket p50/p95: name 0.1/0.4 ms, text 3.9/6.1 ms,
+  semantic 16.7/20.2 ms, hybrid 18.1/23.4 ms; daemon cold start 1.0 s. nDCG@10: hybrid
+  0.77, semantic 0.76, text 0.64, Tantivy BM25 0.58. SciFact: hybrid 0.72, semantic 0.70.
+- Generated 100k chunks (`rove bench --ipc`), socket p95: name 8.3 ms, hybrid 9.5 ms;
+  daemon cold start 2.0 s; idle RSS 397 MB anonymous + 232 MB file-backed.
+- `scripts/stress.py --files 200000`: first index 74 s, no-change reindex 2.9 s, peak RSS
+  446 MB. On CI's macOS runner (M1, 3 cores, 7 GB): 221 s, 25 s, 706 MB.
+
+Misses: cold start and idle RSS are several times over target; 1M chunks is unmeasured
+(`rove bench` stops at 100k).
 
 ## 3. Architecture
 
