@@ -27,7 +27,8 @@ they do it. They are too large to read whole, so find the relevant files
 | `scripts/drive_tui.py .rove-demo "query" OPT-DOWN` | Type into the real search screen and print it. |
 
 Pull requests merge automatically once CI (`scripts/check.sh --full` on macOS and Linux)
-passes.
+passes: `.github/workflows/auto-merge.yml` turns auto-merge on, except for pull requests
+that change the checks themselves, which wait for the owner.
 
 ## Never
 

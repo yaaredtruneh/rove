@@ -37,8 +37,8 @@ good: format, lint, type check, then tests, cheapest first. `--fast` skips the t
   saying so.
 - Fix a flaky test with a sleep or a retry; find the cause, or delete it and say why.
 - Force-push, merge before CI passes, or use forced cleanups.
-- Let a pull request that changes the checks themselves (CI, `scripts/check.sh`,
-  baselines, `AGENTS.md`, `CLAUDE.md`, skills) merge without the user.
+- Let a pull request that changes the checks themselves (CI, `scripts/check.sh`, check
+  settings, evals and baselines, `AGENTS.md`, `CLAUDE.md`, skills) merge without the user.
 
 ## Code
 

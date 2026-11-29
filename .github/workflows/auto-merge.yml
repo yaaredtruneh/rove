@@ -1,0 +1,40 @@
+# Turns on auto-merge for the owner's pull requests, so they merge once CI passes,
+# whoever opened them (a local agent, a cloud agent or the owner). A pull request that
+# changes the checks themselves waits for the owner instead (see Never in AGENTS.md).
+name: auto-merge
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    # Never for forks or other people: the repository is public.
+    if: >-
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Auto-merge, unless the checks themselves change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: |
+          checks='^(\.github/|\.claude/|AGENTS\.md$|CLAUDE\.md$|Cargo\.toml$|clippy\.toml$'
+          checks+='|_typos\.toml$|deny\.toml$|scripts/(check\.sh|quality_gate\.py)$'
+          checks+='|testdata/demo-home\.(baseline|queries)\.json$)'
+          changed=$(gh pr diff "$PR" --name-only)
+          if grep -Eq "$checks" <<<"$changed"; then
+            echo "Changes the checks themselves, so it waits for the owner:"
+            grep -E "$checks" <<<"$changed"
+            if [[ $(gh pr view "$PR" --json autoMergeRequest -q .autoMergeRequest) ]]; then
+              gh pr merge "$PR" --disable-auto
+            fi
+          else
+            gh pr merge "$PR" --auto --squash
+          fi
