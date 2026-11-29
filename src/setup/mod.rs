@@ -312,7 +312,8 @@ fn draw(f: &mut Frame, app: &mut App) {
                     .fg(DIM),
             ),
             Line::from(
-                "Hidden files and ~/Library are never searched. Nothing leaves this Mac.".fg(DIM),
+                "Hidden files and ~/Library are never searched. Nothing leaves this computer."
+                    .fg(DIM),
             ),
         ],
     );
@@ -471,6 +472,18 @@ mod tests {
             .chunks(usize::from(width))
             .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
             .collect()
+    }
+
+    #[test]
+    fn the_folder_screen_says_nothing_leaves_this_computer() {
+        let (_dir, home) = home_with(&["Documents"]);
+        let mut app = App::new(&home, Rules::default(), &[], &[]);
+        let screen = render(&mut app, 120, 30);
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("Nothing leaves this computer."))
+        );
     }
 
     #[test]

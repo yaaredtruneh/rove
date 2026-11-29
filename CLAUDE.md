@@ -2,7 +2,7 @@
 
 # Rove
 
-Local file search for macOS (a Spotlight/Alfred alternative): names, keywords and
+Local file search for macOS and Linux (a Spotlight/Alfred alternative): names, keywords and
 meaning, with highlighted previews. It must be fast and never wrong: a result can be
 missing (if the screen says so), but a bad result is a bug. `src/lib.rs` maps the
 modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadmap.
@@ -14,11 +14,13 @@ modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadm
 | `scripts/check.sh --fast` | While working: format, spelling, `clippy -D warnings` (pedantic). |
 | `scripts/check.sh` | Before the pull request: adds all tests. |
 | `scripts/check.sh --full` | Search, indexing or extraction changed: adds real-model tests and the quality gate. |
+| `scripts/linux.sh` | `src/platform.rs` changed: `check.sh` in a Linux container (Docker). |
 | `scripts/equivalence.sh [BASE]` | A refactor: proves the index and 320 searches are unchanged. |
 | `target/release/rove --data-dir .rove-demo "query"` | Run it on the demo folder (`scripts/demo.sh` indexes it). |
 | `scripts/drive_tui.py .rove-demo "query" OPT-DOWN` | Type into the real search screen and print it. |
 
-Pull requests merge automatically once CI (`scripts/check.sh --full`) passes.
+Pull requests merge automatically once CI (`scripts/check.sh --full` on macOS and Linux)
+passes.
 
 ## Never
 
@@ -32,6 +34,8 @@ Pull requests merge automatically once CI (`scripts/check.sh --full`) passes.
 
 - Rust files start with `//!`; lines ≤ 100 characters, functions ≤ 60 lines;
   `#[allow]` needs a `reason`; `unsafe` only for libc calls, with `// SAFETY:`.
+- Rove runs on macOS and Linux: code that differs by OS lives in `src/platform.rs`;
+  apps and tabs (`src/live.rs`) are macOS only.
 - Tests needing the real model are `#[ignore]` and named `real_model_*`.
 - Search screen: one key per action, never keys macOS reserves (⌃arrows, ⌘); every
   visible change gets a rendered-screen test.

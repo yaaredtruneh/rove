@@ -2,9 +2,9 @@
 //! whole document is previewed, opened at the passage that matched, with the query's
 //! words highlighted. One key per action: ↑/↓ move through results (or past searches,
 //! on an empty query), ⌥↑/⌥↓ or the wheel scroll the preview, ⏎ opens, ^O reveals in
-//! Finder, esc clears and then quits, ^S changes folders. Search is always hybrid; the
-//! command line's `--mode` is for debugging one branch. Installed apps and open
-//! browser tabs ([`crate::live`]) are listed above the files when they match.
+//! the file manager, esc clears and then quits, ^S changes folders. Search is always
+//! hybrid; the command line's `--mode` is for debugging one branch. On macOS, installed
+//! apps and open browser tabs ([`crate::live`]) are listed above the files when they match.
 //!
 //! Queries go to the daemon from a worker thread, so typing never waits for a search.
 //! Each query carries a sequence number; a response older than the one on screen is

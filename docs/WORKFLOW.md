@@ -11,7 +11,7 @@ flowchart TD
     verify -->|passes| review["4. Fresh reviewer: behavior, correctness, rules, simplicity"]
     review -->|findings: fix, max 3 rounds| verify
     review -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
-    pr --> ci["6. CI on macOS: format, lint, tests, evals"]
+    pr --> ci["6. CI on macOS and Linux: format, lint, tests, evals"]
     ci -->|fails: you are notified; agent fixes, max 3| ci
     ci -->|passes| merge["7. Merged to main; you are notified"]
     pr -.->|changes the checks themselves| you["Waits for YOU to merge"]
@@ -47,12 +47,12 @@ straight through.
 
 - [x] Create the GitHub repository and push (`gh repo create`).
 - [x] Settings → General: allow auto-merge, squash merges only, delete merged branches.
-- [x] Settings → Rules: require the `check --full` status on `main` and block force-pushes
+- [x] Settings → Rules: require the `check --full` (macOS) and `check --full (Linux)`
+      statuses on `main` and block force-pushes
       and deletion (public repository, or GitHub Pro for a private one); without it
       auto-merge doesn't wait for CI. Nobody bypasses it, so every change is a pull request.
 - [x] Notifications: on the repository page, Watch → All activity; in Settings →
       Notifications, choose email, the GitHub mobile app, or both.
 - [x] Connect the repository to Cursor (cloud agents and `@cursor` comments); give the
       Cursor GitHub app only the repositories you set up this way.
-- [ ] Make Rove build on Linux, where cloud agents run (the daemon's peer-credential
-      calls are macOS-only today).
+- [x] Make Rove build on Linux, where cloud agents run; CI checks both systems.

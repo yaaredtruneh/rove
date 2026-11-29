@@ -21,7 +21,8 @@ use std::{
     about = "Fast local filename, content, and semantic file search"
 )]
 struct Cli {
-    /// Where the index lives [default: ~/Library/Application Support/Rove]
+    /// Where the index lives [default: ~/Library/Application Support/Rove on macOS,
+    /// ~/.local/share/rove on Linux]
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     /// Threads for the embedding model

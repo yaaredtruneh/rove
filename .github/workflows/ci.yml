@@ -1,6 +1,5 @@
-# CI: the same gate as `scripts/check.sh --full` on a laptop, on every push and pull
-# request, plus a weekly stress run on a large hostile tree. macOS only: Rove uses
-# macOS APIs (peer credentials, Apple events) and the macOS ONNX Runtime build.
+# CI: the same gate as `scripts/check.sh --full` on a laptop, on macOS and Linux, on
+# every push and pull request, plus a weekly stress run on a large hostile tree.
 name: CI
 
 on:
@@ -28,9 +27,16 @@ env:
 
 jobs:
   check:
-    name: check --full
+    # The macOS name stays `check --full`: the rule on main requires it by name.
+    name: ${{ matrix.name }}
     if: github.event_name != 'schedule'
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: check --full, os: macos-15 }
+          - { name: check --full (Linux), os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -75,7 +81,7 @@ jobs:
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" \
-            --body "@${{ github.repository_owner }} CI failed: $RUN"
+            --body "@${{ github.repository_owner }} ${{ matrix.name }} failed: $RUN"
 
   stress:
     name: stress (${{ inputs.files || '200000' }} files)

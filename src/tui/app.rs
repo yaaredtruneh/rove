@@ -3,6 +3,7 @@
 use super::{Exit, Job, history::History};
 use crate::{
     live::{Item, Live},
+    platform,
     preview::Document,
     search::{Hit, Mode, Request, Response, is_stopword},
     ui::file_name,
@@ -12,7 +13,7 @@ use ratatui::{
     layout::Rect,
     widgets::ListState,
 };
-use std::{path::PathBuf, process::Command};
+use std::path::PathBuf;
 
 /// Rows per wheel notch or ⌥↑/⌥↓.
 const SCROLL_STEP: isize = 3;
@@ -292,7 +293,7 @@ impl App {
             return;
         }
         if let Some(path) = self.selected().map(|h| h.path.clone()) {
-            self.status = Some(match Command::new("open").arg(&path).status() {
+            self.status = Some(match platform::open(&path).status() {
                 Ok(s) if s.success() => format!("Opened {}", file_name(&path)),
                 _ => format!("Could not open {}", path.display()),
             });
@@ -307,8 +308,8 @@ impl App {
             None => self.selected().map(|h| h.path.clone()),
         };
         if let Some(path) = path {
-            let _ = Command::new("open").arg("-R").arg(&path).status();
-            self.status = Some(format!("Revealed {} in Finder", file_name(&path)));
+            let _ = platform::reveal(&path).status();
+            self.status = Some(format!("Revealed {}", file_name(&path)));
         }
     }
 }

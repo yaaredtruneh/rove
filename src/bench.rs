@@ -327,7 +327,7 @@ pub fn engine_bench(dir: &Path, runs: usize, threads: usize, ipc: bool) -> Resul
         "dimensions": DIM, "runs_per_mode_transport": runs,
         "warmups_per_mode_transport": QUERIES.len(), "result_cache": false,
         "index_mode": "exact float32 scan", "cold_engine_load_ms": cold, "index_bytes": disk,
-        "harness_max_rss_bytes_macos": max_rss(), "reports": reports,
+        "harness_max_rss_bytes": crate::platform::max_rss_bytes(), "reports": reports,
     }))
 }
 
@@ -389,18 +389,6 @@ fn cli_search(dir: &Path, mode: &str, query: &str) -> Result<Response> {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-/// Peak resident memory of this process, in bytes on macOS.
-fn max_rss() -> Option<i64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage writes a complete rusage into the pointer when it returns 0,
-    // and only then is the value read.
-    #[allow(unsafe_code, reason = "getrusage is a libc call")]
-    unsafe {
-        (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0)
-            .then(|| usage.assume_init().ru_maxrss)
-    }
 }
 
 #[allow(

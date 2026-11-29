@@ -147,7 +147,8 @@ confirmation. A `>` prefix runs any shell command with its output in the preview
 
 ## 5. Indexing
 
-The index is persistent: it lives in `~/Library/Application Support/Rove` and survives
+The index is persistent: it lives in `~/Library/Application Support/Rove` (on Linux,
+`~/.local/share/rove`) and survives
 quitting the UI, stopping the daemon, and rebooting. Today it updates only when
 `rove index` runs. In the target design a launchd agent starts the daemon at login and
 an FSEvents watcher applies additions, edits, renames, and deletions within seconds,
