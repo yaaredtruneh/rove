@@ -50,8 +50,9 @@ straight through.
 - [x] Settings → Rules: require the `check --full` status on `main` and block force-pushes
       and deletion (public repository, or GitHub Pro for a private one); without it
       auto-merge doesn't wait for CI. Nobody bypasses it, so every change is a pull request.
-- [ ] Notifications: on the repository page, Watch → All activity; in Settings →
+- [x] Notifications: on the repository page, Watch → All activity; in Settings →
       Notifications, choose email, the GitHub mobile app, or both.
-- [ ] Connect the repository to Cursor (cloud agents and `@cursor` comments).
+- [x] Connect the repository to Cursor (cloud agents and `@cursor` comments); give the
+      Cursor GitHub app only the repositories you set up this way.
 - [ ] Make Rove build on Linux, where cloud agents run (the daemon's peer-credential
       calls are macOS-only today).
