@@ -304,6 +304,7 @@ impl App {
         if self.query.trim().is_empty() {
             self.shown_seq = self.seq;
             self.semantic_pending = false;
+            self.semantic_error = None;
             self.results.clear();
             self.list.select(None);
             self.latency_ms = None;

@@ -156,8 +156,7 @@ pub struct Response {
     /// The model was still loading, so results come from names and text only.
     #[serde(default)]
     pub semantic_pending: bool,
-    /// The model could not load, so results come from names and text only; it is
-    /// loading again.
+    /// Why results by meaning are missing; the results come from names and text only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_error: Option<String>,
 }
@@ -690,9 +689,8 @@ mod tests {
         Embedder::Loading(mpsc::channel().1)
     }
 
-    #[test]
-    fn a_failed_load_leaves_a_partial_answer_without_meaning_and_loads_again() {
-        let mut req = Request {
+    fn partial_hybrid() -> Request {
+        Request {
             version: 1,
             query: "lease".into(),
             mode: Mode::Hybrid,
@@ -700,7 +698,12 @@ mod tests {
             directory: None,
             file_type: None,
             partial: true,
-        };
+        }
+    }
+
+    #[test]
+    fn a_failed_load_leaves_a_partial_answer_without_meaning_and_loads_again() {
+        let mut req = partial_hybrid();
         let mut model = failed_load();
         let (found, why) = choose_model(&mut model, "id", &req, still_loading).unwrap();
         assert!(found.is_none());
@@ -716,5 +719,16 @@ mod tests {
             panic!("a complete answer needs the model");
         };
         assert!(error.to_string().contains("weights are damaged"));
+    }
+
+    #[test]
+    fn a_changed_model_asks_for_a_restart_and_is_not_loaded_again() {
+        let req = partial_hybrid();
+        let mut model = Embedder::Changed;
+        let restart = || -> Embedder { panic!("a changed model must not load again") };
+        let (found, why) = choose_model(&mut model, "id", &req, restart).unwrap();
+        assert!(found.is_none());
+        assert!(why.unwrap_or_default().contains("rove stop"));
+        assert!(matches!(model, Embedder::Changed));
     }
 }
