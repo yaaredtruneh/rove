@@ -53,6 +53,8 @@ pub(super) struct App {
     pub(super) error: Option<String>,
     /// The results shown come from names and text only: the model is still loading.
     pub(super) semantic_pending: bool,
+    /// Why results by meaning are missing from the last answer.
+    pub(super) semantic_error: Option<String>,
     /// When to send the query again to get results by meaning.
     retry_at: Option<Instant>,
     /// The search that asked the same query again; its answer keeps the focus.
@@ -82,6 +84,7 @@ impl App {
             status: None,
             error: None,
             semantic_pending: false,
+            semantic_error: None,
             retry_at: None,
             retried_seq: 0,
             document: None,
@@ -173,6 +176,7 @@ impl App {
             Ok(r) => {
                 self.latency_ms = r.timings.client_total_ms;
                 self.semantic_pending = r.semantic_pending;
+                self.semantic_error = r.semantic_error;
                 self.retry_at = r.semantic_pending.then(|| Instant::now() + RETRY);
                 let focused = self.selected().map(|hit| hit.path.clone());
                 let on_live = self.selected_live().is_some();
@@ -393,6 +397,7 @@ pub(super) mod tests {
             results: Vec::new(),
             timings: crate::search::Timings::default(),
             semantic_pending,
+            semantic_error: None,
         }
     }
 
@@ -422,6 +427,7 @@ pub(super) mod tests {
             results: Vec::new(),
             timings: crate::search::Timings::default(),
             semantic_pending: false,
+            semantic_error: None,
         };
         app.receive(2, Ok(response));
         app.receive(1, Err("old".into()));

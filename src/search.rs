@@ -156,6 +156,10 @@ pub struct Response {
     /// The model was still loading, so results come from names and text only.
     #[serde(default)]
     pub semantic_pending: bool,
+    /// The model could not load, so results come from names and text only; it is
+    /// loading again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_error: Option<String>,
 }
 
 /// A ranked file from one branch.
@@ -407,6 +411,8 @@ fn excerpt_of(
 enum Embedder {
     Ready(Box<Model>),
     Loading(mpsc::Receiver<Result<Box<Model>>>),
+    /// The model loaded with an identity the index was not built with.
+    Changed,
 }
 
 /// Loads the model on another thread.
@@ -501,15 +507,10 @@ impl Engine {
         let reload = Instant::now();
         self.refresh()?;
         timings.reload_ms = elapsed_ms(reload);
-        let (dir, threads) = (&self.dir, self.threads);
-        let model = match req.mode {
-            Mode::Name | Mode::Text => None,
-            // A complete answer already waited for the model, before the transaction.
-            Mode::Hybrid | Mode::Semantic => ready(&mut self.model, &self.identity, false, || {
-                load_model(dir, threads)
-            })?,
-        };
-        let semantic_pending = req.mode == Mode::Hybrid && model.is_none();
+        let restart = || load_model(&self.dir, self.threads);
+        let (model, semantic_error) = choose_model(&mut self.model, &self.identity, req, restart)?;
+        let semantic_pending =
+            req.mode == Mode::Hybrid && model.is_none() && semantic_error.is_none();
         let s = &self.snapshot;
         let allowed = s.allowed(req);
         let k = (req.limit * 5).max(50).min(s.files.len().max(1));
@@ -533,6 +534,7 @@ impl Engine {
             results,
             timings,
             semantic_pending,
+            semantic_error,
         })
     }
 
@@ -552,9 +554,27 @@ impl Engine {
     }
 }
 
+/// The model a search uses, if it has loaded, and why it is missing from a partial answer.
+/// A complete answer already waited for it, before its transaction.
+fn choose_model<'a>(
+    model: &'a mut Embedder,
+    identity: &str,
+    req: &Request,
+    restart: impl FnOnce() -> Embedder,
+) -> Result<(Option<&'a mut Model>, Option<String>)> {
+    if matches!(req.mode, Mode::Name | Mode::Text) {
+        return Ok((None, None));
+    }
+    match ready(model, identity, false, restart) {
+        Ok(model) => Ok((model, None)),
+        Err(e) if req.partial => Ok((None, Some(format!("{e:#}")))),
+        Err(e) => Err(e),
+    }
+}
+
 /// The model once it has loaded, waiting for it if `wait`. A failed load is an error
-/// for the search that finds it, and loading starts over (`restart`), so fixing the
-/// model files needs no daemon restart.
+/// for the search that finds it, and loading starts over (`restart`), so restoring the
+/// model files needs no daemon restart; a changed model does.
 fn ready<'a>(
     model: &'a mut Embedder,
     identity: &str,
@@ -574,10 +594,7 @@ fn ready<'a>(
         };
         match loaded.and_then(|m| m) {
             Ok(m) if m.identity == identity => *model = Embedder::Ready(m),
-            Ok(_) => {
-                *model = restart();
-                bail!("the model changed while loading; try again");
-            }
+            Ok(_) => *model = Embedder::Changed,
             Err(e) => {
                 *model = restart();
                 bail!("cannot load the model: {e:#}");
@@ -586,6 +603,7 @@ fn ready<'a>(
     }
     match model {
         Embedder::Ready(m) => Ok(Some(m)),
+        Embedder::Changed => bail!("the model changed; restart Rove with `rove stop`"),
         Embedder::Loading(_) => unreachable!("resolved above"),
     }
 }
@@ -656,4 +674,47 @@ fn join<T>(handle: ScopedJoinHandle<'_, Result<T>>, branch: &str) -> Result<T> {
     handle
         .join()
         .map_err(|_| anyhow!("{branch} worker panicked"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_load() -> Embedder {
+        let (loaded, loading) = mpsc::channel();
+        loaded.send(Err(anyhow!("weights are damaged"))).unwrap();
+        Embedder::Loading(loading)
+    }
+
+    fn still_loading() -> Embedder {
+        Embedder::Loading(mpsc::channel().1)
+    }
+
+    #[test]
+    fn a_failed_load_leaves_a_partial_answer_without_meaning_and_loads_again() {
+        let mut req = Request {
+            version: 1,
+            query: "lease".into(),
+            mode: Mode::Hybrid,
+            limit: 10,
+            directory: None,
+            file_type: None,
+            partial: true,
+        };
+        let mut model = failed_load();
+        let (found, why) = choose_model(&mut model, "id", &req, still_loading).unwrap();
+        assert!(found.is_none());
+        assert_eq!(
+            why.as_deref(),
+            Some("cannot load the model: weights are damaged")
+        );
+        assert!(matches!(model, Embedder::Loading(_)), "loading again");
+
+        req.partial = false;
+        let mut model = failed_load();
+        let Err(error) = choose_model(&mut model, "id", &req, still_loading) else {
+            panic!("a complete answer needs the model");
+        };
+        assert!(error.to_string().contains("weights are damaged"));
+    }
 }

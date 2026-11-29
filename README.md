@@ -218,9 +218,11 @@ active daemon request bounds concurrent inference; slow clients have read/write 
   daemon's physical footprint is about 290 MB (842 MB before memory-mapping), plus
   reclaimable mapped pages. ARM64 scans use NEON. A starting daemon answers by name and
   text in about 0.1 s and loads the model on another thread; until then the search screen
-  says results by meaning are still loading, and the command line waits for them. A
-  failed load is reported to the search that needed it and tried again. The local socket
-  directory is private and peers must have the current UID.
+  says results by meaning are still loading, and the command line waits for them. When
+  they arrive, the focus stays on the file it was on. A failed load is reported (the
+  search screen still answers by name and text) and tried again on the next search; a
+  model replaced while Rove runs needs `rove stop`. The local socket directory is
+  private and peers must have the current UID.
 
 ## Checks
 

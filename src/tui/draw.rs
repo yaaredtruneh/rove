@@ -56,6 +56,10 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
             " {} results · {ms:.0} ms · by name and text; meaning is loading… ",
             app.results.len()
         ),
+        (Some(ms), _) if let Some(why) = &app.semantic_error => format!(
+            " {} results · {ms:.0} ms · by name and text; {why} ",
+            app.results.len()
+        ),
         (Some(ms), _) => format!(" {} results · {ms:.0} ms ", app.results.len()),
         (None, _) => String::new(),
     };
@@ -434,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn results_found_before_the_model_loads_say_meaning_is_still_loading() {
+    fn results_by_name_and_text_say_whether_meaning_is_loading_or_failed() {
         let mut app = app();
         typed(&mut app, "lease");
         app.take_search(Instant::now());
@@ -449,6 +453,10 @@ mod tests {
         app.semantic_pending = false;
         let rows = screen(&mut app);
         assert!(rows[2].contains("0 results · 3 ms ╯"), "{}", rows[2]);
+        app.semantic_error = Some("cannot load the model".into());
+        let rows = screen(&mut app);
+        let expected = "0 results · 3 ms · by name and text; cannot load the model ╯";
+        assert!(rows[2].contains(expected), "{}", rows[2]);
     }
 
     fn hit(path: &str) -> Hit {
@@ -468,6 +476,7 @@ mod tests {
             results: paths.iter().map(|p| hit(p)).collect(),
             timings: crate::search::Timings::default(),
             semantic_pending,
+            semantic_error: None,
         }
     }
 
