@@ -12,8 +12,8 @@ flowchart TD
     review -->|findings: fix, max 3 rounds| verify
     review -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
     pr --> ci["6. CI on macOS and Linux: format, lint, tests, evals"]
-    ci -->|fails: you are notified; agent fixes, max 3| ci
-    ci -->|passes| merge["7. Merged to main; you are notified"]
+    ci -->|fails: a comment mentions you; agent fixes, max 3| ci
+    ci -->|passes| merge["7. Merged to main"]
     pr -.->|changes the checks themselves| you["Waits for YOU to merge"]
     review -.->|still failing after 3| ask["Agent stops and asks you"]
     ci -.->|still failing after 3| ask
@@ -28,8 +28,10 @@ straight through.
    plan says what you mean. Bigger work: ask it to show how it will verify the result.
 2. Approve the plan and switch to auto-accept edits (or send it to a cloud agent), so it
    doesn't stop to ask.
-3. Wait. The agent runs the `ship` skill and opens a pull request that mentions you, so
-   GitHub notifies you when it opens, when CI fails, and when it merges.
+3. Wait. The agent runs the `ship` skill and opens a pull request. Cursor notifies you
+   when a cloud agent finishes, and if CI fails, a comment on the pull request mentions
+   you. GitHub doesn't notify you when the pull request opens or merges: the agent does
+   both under your account, and GitHub never notifies you about your own actions.
 4. If CI keeps failing or the agent stops to ask, read its last message and decide.
 5. Want something different after it merged or while it is open? Comment on the pull
    request with `@cursor` and what to change; that starts the loop again.

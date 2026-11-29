@@ -320,6 +320,10 @@ mod tests {
     #[test]
     fn unreadable_folders_are_reported_not_dropped_silently() {
         use std::os::unix::fs::PermissionsExt;
+        if crate::daemon::current_uid() == 0 {
+            eprintln!("skipped: root reads folders with permissions 000, so none is unreadable");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let locked = dir.path().join("locked");
         fs::create_dir_all(&locked).unwrap();
