@@ -11,6 +11,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+# UTF-8, so the line-length check counts characters rather than bytes.
+export LC_ALL=C.UTF-8
 
 level=standard
 case "${1:-}" in

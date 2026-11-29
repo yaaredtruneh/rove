@@ -7,9 +7,11 @@ meaning, with highlighted previews. It must be fast and never wrong: a result ca
 missing (if the screen says so), but a bad result is a bug. `src/lib.rs` maps the
 modules; `README.md` is for users; `docs/SPEC.md` holds the design and the roadmap.
 
-The bar is Astral's [uv](https://github.com/astral-sh/uv),
-[ruff](https://github.com/astral-sh/ruff) and [ty](https://github.com/astral-sh/ty): when
-unsure how to write code, tests, CI or docs, do what they do.
+The quality bar is Astral's [uv](https://github.com/astral-sh/uv),
+[ruff](https://github.com/astral-sh/ruff) and [ty](https://github.com/astral-sh/ty): their
+code, tests, infrastructure and docs. For guidance or inspiration on anything, see how
+they do it. They are too large to read whole, so find the relevant files
+(`gh search code --repo astral-sh/uv "..."`) and read just those.
 
 ## Commands
 
@@ -19,6 +21,7 @@ unsure how to write code, tests, CI or docs, do what they do.
 | `scripts/check.sh` | Before the pull request: adds all tests. |
 | `scripts/check.sh --full` | Search, indexing or extraction changed: adds real-model tests and the quality gate. |
 | `scripts/linux.sh` | `src/platform.rs` changed: `check.sh` in a Linux container (Docker). |
+| `scripts/cloud-setup.sh` | Never by hand: Cursor runs it to prepare each cloud agent machine. |
 | `scripts/equivalence.sh [BASE]` | A refactor: proves the index and 320 searches are unchanged. |
 | `target/release/rove --data-dir .rove-demo "query"` | Run it on the demo folder (`scripts/demo.sh` indexes it). |
 | `scripts/drive_tui.py .rove-demo "query" OPT-DOWN` | Type into the real search screen and print it. |
