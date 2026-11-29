@@ -12,12 +12,11 @@ description: Takes an approved plan to a merged pull request - implement, one ve
    found and start the next round. At most three rounds; a clean first round is the
    only round.
 3. **Open the pull request.** Commit (message as `AGENTS.md` describes under Done
-   means), push the branch, and run `gh pr create --fill`.
-4. **Merge.** If `CLAUDE.md` says pull requests merge automatically, run
-   `gh pr merge --auto --squash --body "<message>"`, unless the pull request changes the
-   checks themselves (see Never in `AGENTS.md`); then leave it for the user and say so.
-   The message is the whole change's commit message as Done means describes, with no
-   `Co-authored-by` lines: without `--body`, GitHub credits other commit authors (such
-   as Cursor Agent) on `main`, and `main` is authored by the user alone.
+   means), push the branch, and run `gh pr create --fill`. Each pull request gets a new
+   branch from the latest `main`: after a squash merge, a reused branch's history no
+   longer matches `main`, and its next pull request can silently change nothing.
+4. **Merge.** `CLAUDE.md` says how pull requests merge; don't merge one yourself. If it
+   changes the checks themselves (see Never in `AGENTS.md`), say that it waits for the
+   user.
 5. **Watch CI** with `gh pr checks --watch`. If it fails, fix and push, at most three
    times; then stop and report what you tried.

@@ -10,7 +10,7 @@ flowchart TD
     verify -->|fails: fix| verify
     verify -->|passes| review["4. Fresh reviewer: behavior, correctness, rules, simplicity"]
     review -->|findings: fix, max 3 rounds| verify
-    review -->|clean| pr["5. Agent: open PR, turn on auto-merge"]
+    review -->|clean| pr["5. Agent: open PR; CI turns on auto-merge"]
     pr --> ci["6. CI on macOS and Linux: format, lint, tests, evals"]
     ci -->|fails: a comment mentions you; agent fixes, max 3| ci
     ci -->|passes| merge["7. Merged to main"]
@@ -42,8 +42,8 @@ straight through.
   searches you care about, especially ones Rove gets wrong. Raise
   `testdata/demo-home.baseline.json` when search improves.
 - Merge the pull requests that change the checks themselves (CI, `scripts/check.sh`,
-  baselines, `AGENTS.md`, `CLAUDE.md`, skills); they never merge on their own. In the
-  merge box, delete any `Co-authored-by: Cursor Agent` line, so `main` is yours alone.
+  baselines, `AGENTS.md`, `CLAUDE.md`, skills); they never merge on their own. The list is in
+  `.github/workflows/auto-merge.yml`.
 - When you correct an agent, it records the lesson; skim those lines in its pull request.
 
 ## One-time setup
