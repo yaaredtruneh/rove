@@ -48,7 +48,8 @@ pub struct File {
     pub modified: u64,
     /// BLAKE3 of the contents, or `metadata:size:modified` for unread formats.
     pub hash: String,
-    /// The last index attempt failed; what is indexed is an older version.
+    /// The last index attempt failed, or the contents are not read yet; what is indexed
+    /// is an older version, or only the name.
     pub stale: bool,
     /// Byte offsets of PDF page starts in the extracted text.
     pub pages: Vec<usize>,
@@ -254,10 +255,11 @@ impl Snapshot {
         let mut ids = HashMap::new();
         let mut stmt = conn.prepare(
             "SELECT id, path, ext, size, modified, hash, pages,
-                    EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
+                    hash = ?1
+                    OR EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
              FROM files ORDER BY path",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([crate::ingest::PENDING])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             ids.insert(id, files.len());
@@ -314,6 +316,11 @@ impl Snapshot {
         read(&dir.join(FILE_NAME), &key)
     }
 }
+/// Writes the cache for the generation `conn` is about to commit, whose key is `key`.
+pub fn write_current(dir: &Path, conn: &Connection, identity: &str, key: &str) -> Result<()> {
+    write(dir, key, &Snapshot::load(conn, identity)?)
+}
+
 /// Rebuild the cache for the current generation (after `rove index` commits).
 pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
     let conn = store::read(dir)?;
@@ -328,6 +335,7 @@ pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
 /// Identifies one published generation of the database for derived indexes.
 pub fn key(conn: &Connection, identity: &str) -> Result<String> {
     let generation = store::get(conn, "generation")?.context("missing generation")?;
+    let publish = store::get(conn, "publish_id")?.unwrap_or_default();
     // Rowid maxima are O(log n); every publish also bumps the generation.
     let max = |table: &str| -> Result<i64> {
         Ok(conn.query_row(
@@ -337,7 +345,7 @@ pub fn key(conn: &Connection, identity: &str) -> Result<String> {
         )?)
     };
     Ok(format!(
-        "{FORMAT}|{}|{identity}|{generation}|{}|{}",
+        "{FORMAT}|{}|{identity}|{generation}|{publish}|{}|{}",
         store::SCHEMA,
         max("files")?,
         max("chunks")?,

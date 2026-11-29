@@ -177,11 +177,13 @@ actionable error. Real cloud-provider behavior has not been validated; select do
 local files for this prototype.
 
 An index run detects additions, changes, renames, and removals in its selected roots.
-It publishes one SQLite transaction, then updates the derived full-text index and
-snapshot file; queries pin a committed generation and remap the snapshot on the next
-request after a generation changes. That first request pays reload latency, disclosed
-separately from steady-state benchmarks. An unchanged
-reindex still updates the freshness timestamp and generation.
+It walks first and publishes every name, so the whole tree is findable by name before
+any file is read; a document not read yet is listed as stale. New documents then fill
+in with their contents, in batches. Each publish is one SQLite transaction followed by a
+full-text update; the first and last publishes also write the matching snapshot file,
+and the daemon rebuilds it for the batches in between. Queries pin a committed
+generation and remap the snapshot on the next request after a generation changes. An
+unchanged reindex still updates the freshness timestamp and generation.
 
 Failed extraction preserves prior searchable contents and marks them stale. A newly
 failed file remains discoverable by filename. Unreadable files are counted on stderr
@@ -194,8 +196,11 @@ Bounds: one indexing process per data directory; 20 MiB supported-file input, 8 
 extracted text/XML, 2,000 PDF pages, 10-second extraction subprocess deadline, and 512 MiB
 staging budget per index run. Select smaller roots if the staging limit is exceeded.
 Parsers are not a hardened malicious-document sandbox. Indexing runs at reduced process
-priority, and model inference uses bounded CPU threads (`--threads`, default 2). A single
-active daemon request bounds concurrent inference; slow clients have read/write deadlines.
+priority, and model inference uses bounded CPU threads (`--threads`, default 2, per
+model). Indexing embeds one passage at a time on several models at once, one per
+`--threads` cores and at most four, each holding its own ~200 MB copy of the model. A
+single active daemon request bounds concurrent inference; slow clients have read/write
+deadlines.
 
 ## Model and persistence
 

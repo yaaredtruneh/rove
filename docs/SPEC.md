@@ -196,7 +196,9 @@ Tiers make a large disk feel instantly searchable:
 - **Change detection**: `(dev, inode, size, mtime)` first; hash only when that changes.
   Read each file once (hash and extract from the same buffer).
 - **Pipeline**: bounded channels between crawl → extract (process pool only for PDF/DOCX
-  and other risky parsers; in-process for plain text) → chunk → embed (batched) → commit.
+  and other risky parsers; in-process for plain text) → chunk → embed → commit. Today:
+  names are published after the walk; passages are embedded one at a time (batching pads
+  to the longest passage and is slower) on up to four single-session workers.
 - **Commits**: small batches, each publishing a new generation. Results improve while indexing.
 - **Watcher**: FSEvents with a persisted last event ID, so a restart catches up without rescanning.
 - **Exclusions**: hidden entries, `~/Library` and the data dir are never indexed. Build

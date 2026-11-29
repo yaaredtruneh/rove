@@ -171,8 +171,13 @@ pub fn index(
                 s.changed, s.chunks
             );
         } else if tty {
+            let named = if s.named {
+                "; every file is findable by name"
+            } else {
+                ""
+            };
             eprint!(
-                "\r\x1b[2KIndexing: {} files checked, {} new or changed",
+                "\r\x1b[2KIndexing: {} files checked, {} new or changed{named}",
                 s.checked, s.changed
             );
         }
