@@ -54,7 +54,7 @@ struct Envelope {
     error: Option<String>,
 }
 
-fn current_uid() -> libc::uid_t {
+pub(crate) fn current_uid() -> libc::uid_t {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
