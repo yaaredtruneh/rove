@@ -19,7 +19,6 @@ import argparse
 import json
 import os
 import random
-import re
 import shutil
 import subprocess
 import sys
@@ -118,13 +117,20 @@ def churn(texts, rng, share=0.01):
     return len(chosen)
 
 
-def timed(cmd, **kw):
-    """Runs `cmd` under /usr/bin/time -l; returns seconds, peak RSS in bytes, process."""
-    started = time.monotonic()
-    proc = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, **kw)
-    elapsed = time.monotonic() - started
-    rss = re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
-    return elapsed, int(rss.group(1)) if rss else None, proc
+def timed(cmd):
+    """Runs `cmd`; returns seconds, peak RSS in bytes, and the finished process."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        started = time.monotonic()
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        _, status, usage = os.wait4(proc.pid, 0)
+        elapsed = time.monotonic() - started
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read().decode(errors="replace"), err.read().decode(errors="replace")
+    # ru_maxrss is in bytes on macOS and in kilobytes on Linux.
+    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return elapsed, rss, subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def rove(binary, data, *args):
