@@ -25,7 +25,8 @@
 //! screen, [`progress`] the indexing view; [`ui`] holds what they share. [`commands`]
 //! implements each `rove` command on top of all this.
 //!
-//! [`bench`] and [`eval`] measure speed and quality during development.
+//! [`bench`] and [`eval`] measure speed and quality during development. [`platform`]
+//! holds what differs between macOS and Linux.
 
 use std::time::Instant;
 
@@ -46,6 +47,7 @@ pub mod ingest;
 pub mod live;
 pub mod model;
 pub mod names;
+pub mod platform;
 pub mod preview;
 pub mod progress;
 pub mod search;

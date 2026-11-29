@@ -23,7 +23,8 @@ esac
 step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 need() {
   command -v "$1" >/dev/null || {
-    echo "missing $1; install the tools with: brew install cargo-nextest typos-cli cargo-deny cargo-shear" >&2
+    echo "missing $1; install the tools with: brew install (macOS) or cargo binstall (Linux)" \
+      "cargo-nextest typos-cli cargo-deny cargo-shear" >&2
     exit 1
   }
 }
@@ -69,7 +70,8 @@ cargo shear
 [[ $level == standard ]] && { echo; echo "all checks passed"; exit 0; }
 
 model="${ROVE_TEST_MODEL:-}"
-for candidate in "$PWD/.rove-demo/model" "$HOME/Library/Application Support/Rove/model"; do
+for candidate in "$PWD/.rove-demo/model" "$HOME/Library/Application Support/Rove/model" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/rove/model"; do
   [[ -z "$model" && -f "$candidate/manifest.json" ]] && model="$candidate"
 done
 [[ -n "$model" ]] || { echo "--full needs a model; set ROVE_TEST_MODEL" >&2; exit 1; }

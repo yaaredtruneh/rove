@@ -4,8 +4,9 @@ A local Rust CLI for indexed filename, keyword, and semantic file search. One re
 engine serves a thin CLI over a private Unix socket. No source files are rescanned
 on a query, and no network inference or paid service is used.
 
-This is an English-first macOS prototype. It has no GUI, OCR, cloud integration,
-file watcher, or packaged release installer yet.
+This is an English-first prototype for macOS and Linux; apps and browser tabs in results
+are macOS only. It has no GUI, OCR, cloud integration, file watcher, Windows support, or
+packaged release installer yet.
 
 ## Try it on your Mac
 
@@ -33,14 +34,14 @@ throughout. Search is always hybrid (name, text and meaning together). One key p
 | ↑ / ↓ | move through results; on an empty query, walk past searches |
 | ⌥↑ / ⌥↓ (or the wheel) | scroll the preview |
 | ⏎ | open the file or app, or switch to the tab |
-| ^O | reveal in Finder |
+| ^O | reveal in Finder (on Linux, open its folder) |
 | esc | clear the query; on an empty query, quit |
 | ^S | change folders |
 
 Option-Backspace deletes a word, as everywhere on a Mac.
 
-Installed apps and the open tabs of running browsers (Safari, Chrome, Arc, Brave, Edge)
-are listed above the files when they match: "saf" finds Safari, "vsc" Visual Studio
+On macOS, installed apps and the open tabs of running browsers (Safari, Chrome, Arc,
+Brave, Edge) are listed above the files when they match: "saf" finds Safari, "vsc" Visual Studio
 Code, "pull req" the tab you left open. Enter opens the app or switches to the exact
 tab. Tabs are read with Apple events, so the first search asks once per browser whether
 your terminal may control it. Until you answer, or if you say no, the browser's preview
@@ -66,9 +67,11 @@ result feels wrong, add the query and the file you expected to
 
 ## Build and run
 
-Requires Rust 1.92+, Apple command line tools, macOS 14.4+, and `curl` for the
-first-run model download. Cargo downloads open-source dependencies and the static ONNX
-Runtime CPU/CoreML distribution at build time. Inference is explicitly configured for CPU.
+Requires Rust 1.92+, `curl` for the first-run model download, and either macOS 14.4+
+with Apple command line tools or Linux with a C compiler, `pkg-config` and OpenSSL
+headers (`build-essential pkg-config libssl-dev` on Debian/Ubuntu); opening files on
+Linux uses `xdg-open`. Cargo downloads open-source dependencies and the static ONNX
+Runtime distribution at build time. Inference is explicitly configured for CPU.
 
 ```sh
 scripts/install.sh                  # or: cargo install --path . --locked
@@ -96,7 +99,8 @@ data directory. Searches never download or index. Rerun `rove index` to pick up 
 changes; a running daemon serves the new index on the next query.
 
 `--data-dir DIR` selects an isolated model/index/socket identity. Use the same directory
-for every command. The default is `~/Library/Application Support/Rove`, with private
+for every command. The default is `~/Library/Application Support/Rove` on macOS and
+`$XDG_DATA_HOME/rove` (usually `~/.local/share/rove`) on Linux, with private
 permissions. A stale socket after abrupt termination is replaced on the next start.
 
 The supplied local demo, when prepared, uses `--data-dir .rove`; it indexes only the
@@ -247,8 +251,8 @@ no-change reindex, a reindex after 1% churn, search latency, peak memory, and in
 On an M2 with 8 GB, 100,000 files (2,000 of them text) index in 76 s, nearly all of it
 embedding at about 30 ms per passage on two threads; a reindex with no changes takes
 2.7 s, and hybrid search 7.9 ms at p95 (name search 3.2 ms). Close other heavy work
-first: a run that pushes the Mac into swap measures the swap, not Rove. Rove uses macOS
-APIs, so a larger run needs a Mac server.
+first: a run that pushes the Mac into swap measures the swap, not Rove. A larger run
+needs a bigger Mac or a Linux server.
 
 ## Reproducible benchmarks
 

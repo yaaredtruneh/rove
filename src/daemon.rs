@@ -10,10 +10,11 @@
 
 #![allow(
     unsafe_code,
-    reason = "locks, peer credentials and signals are libc calls; each has a SAFETY comment"
+    reason = "locks and signals are libc calls; each has a SAFETY comment"
 )]
 
 use crate::{
+    platform,
     search::{Engine, Request, Response},
     store,
 };
@@ -59,7 +60,7 @@ fn current_uid() -> libc::uid_t {
 }
 
 /// The socket for the data directory `dir`, in a private per-user folder. The name is a
-/// hash of the directory, because macOS limits socket paths to about 100 bytes.
+/// hash of the directory, because macOS and Linux limit socket paths to about 100 bytes.
 pub fn socket_path(dir: &Path) -> Result<PathBuf> {
     let canonical = dir
         .canonicalize()
@@ -123,11 +124,8 @@ impl Drop for RemoveOnDrop {
 }
 
 fn peer_is_current_user(stream: &UnixStream) -> Result<()> {
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: the descriptor is the open stream; uid and gid are valid out-pointers.
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
     ensure!(
-        rc == 0 && uid == current_uid(),
+        platform::peer_uid(stream) == Some(current_uid()),
         "IPC peer is not the current user"
     );
     Ok(())
@@ -262,21 +260,7 @@ pub fn running(dir: &Path) -> bool {
 /// PID of the process serving the socket, from the kernel rather than a file, so
 /// daemons from older builds (or with a stale daemon.json) can still be stopped.
 fn peer_pid(dir: &Path) -> Option<libc::pid_t> {
-    let stream = UnixStream::connect(socket_path(dir).ok()?).ok()?;
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: the descriptor is the open stream; `pid` and `len` describe a writable
-    // buffer of exactly the size LOCAL_PEERPID returns.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&raw mut pid).cast(),
-            &raw mut len,
-        )
-    };
-    (rc == 0 && pid > 0).then_some(pid)
+    platform::peer_pid(&UnixStream::connect(socket_path(dir).ok()?).ok()?)
 }
 
 /// Stops the daemon for `dir`. Returns false if none was running.

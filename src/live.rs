@@ -242,8 +242,13 @@ impl Live {
 /// Apps are sent before the first tabs, which can wait minutes on a permission prompt.
 /// Every browser is asked again on every refresh: a "no" costs nothing to repeat, and
 /// the person may have changed their mind in System Settings.
+///
+/// Apps and tabs are macOS only: elsewhere nothing ever arrives.
 pub fn spawn() -> mpsc::Receiver<Live> {
     let (tx, rx) = mpsc::channel();
+    if !cfg!(target_os = "macos") {
+        return rx;
+    }
     thread::spawn(move || {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let read_tabs = std::env::var_os("ROVE_NO_TABS").is_none();
@@ -521,6 +526,7 @@ mod tests {
         assert_eq!(host("about:blank"), "about:blank");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn installed_apps_are_found_here() {
         let apps = installed_apps(None);

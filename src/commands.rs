@@ -2,7 +2,7 @@
 
 use crate::{
     daemon::{self, FileLock},
-    extract, ingest, model, progress,
+    extract, ingest, model, platform, progress,
     search::Request,
     setup, store, tui,
     ui::thousands,
@@ -17,7 +17,7 @@ use std::{
 
 /// Where the index lives unless `--data-dir` says otherwise.
 pub fn default_dir() -> Result<PathBuf> {
-    Ok(home()?.join("Library/Application Support/Rove"))
+    Ok(platform::data_dir(&home()?))
 }
 
 fn home() -> Result<PathBuf> {
