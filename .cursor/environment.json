@@ -1,0 +1,3 @@
+{
+  "install": "scripts/cloud-setup.sh"
+}
