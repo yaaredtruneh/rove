@@ -21,9 +21,9 @@ use std::{
 };
 
 /// Runs `job` on a worker thread while showing its progress full screen. `estimate`
-/// (files to walk) gives the walk a percentage; reading documents always has one,
-/// with time left. Ctrl-C exits
-/// the process: published batches stay searchable and the next run resumes.
+/// (files to walk) gives the walk a percentage; reading documents always has one, with
+/// time left. Ctrl-C exits the process: published batches stay searchable and the next
+/// run resumes.
 pub fn indexing<T: Send + 'static>(
     home: &Path,
     estimate: Option<usize>,
@@ -159,7 +159,7 @@ fn draw_gauge(f: &mut Frame, area: Rect, s: &Status, ratio: Option<f64>) {
 /// "Elapsed 1:02 · about 3:10 left", with the estimate only once it means something.
 fn time_line(s: &Status, ratio: Option<f64>, elapsed: Duration) -> Line<'static> {
     let left = ratio
-        .filter(|&r| s.named && r > 0.02 && !s.saving)
+        .filter(|&r| s.named && (0.02..1.0).contains(&r) && !s.saving)
         .map(|r| elapsed.mul_f64((1.0 - r) / r));
     let mut spans = vec!["Elapsed ".fg(DIM), clock(elapsed).bold()];
     if let Some(left) = left {
@@ -226,7 +226,12 @@ mod tests {
             assert!(shown.contains(expected), "missing {expected:?}");
         }
         assert!(!shown.contains("left "), "no time left while walking");
-        assert!(screen(&status, None).contains("1,500 files found"));
+        let without_estimate = screen(&status, None);
+        assert_eq!(
+            without_estimate.matches("1,500 files found").count(),
+            2,
+            "gauge and count"
+        );
     }
 
     #[test]

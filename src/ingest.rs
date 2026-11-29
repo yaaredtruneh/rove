@@ -85,9 +85,21 @@ pub fn index(
     model: &mut Lazy,
     progress: &mut dyn FnMut(&Status),
 ) -> Result<IndexReport> {
+    index_in_batches(dir, roots, model, progress, BATCH_BYTES)
+}
+
+/// [`index`], publishing whenever `batch_bytes` of prepared files are staged.
+fn index_in_batches(
+    dir: &Path,
+    roots: &[PathBuf],
+    model: &mut Lazy,
+    progress: &mut dyn FnMut(&Status),
+    batch_bytes: usize,
+) -> Result<IndexReport> {
     let started = Instant::now();
     let identity = model.identity.clone();
     let mut run = Run::open(dir, roots, &identity)?;
+    run.batch_bytes = batch_bytes;
     let old = store::paths(&run.conn, "SELECT path FROM files")?;
     let rules = Rules::new(&dir.canonicalize()?, store::excludes(&run.conn)?);
     let mut seen = HashSet::new();
@@ -139,8 +151,9 @@ pub fn index(
     if !run.batch.is_empty() {
         run.publish(None, true)?;
     }
-    // A batch published as it filled up may have been the last one.
-    snapshot::refresh(dir, &identity)?;
+    if run.snapshot_behind {
+        snapshot::refresh(dir, &identity)?;
+    }
     let mut report = run.finish();
     report.elapsed_ms = crate::elapsed_ms(started);
     Ok(report)
@@ -239,8 +252,13 @@ struct Run<'a> {
     roots: Vec<PathBuf>,
     report: IndexReport,
     batch: Batch,
-    /// Files whose contents are prepared (or need none), for progress.
+    /// Staged bytes that fill a batch.
+    batch_bytes: usize,
+    /// The last publish left the snapshot to the daemon.
+    snapshot_behind: bool,
+    /// Documents found by the walk, for progress.
     documents: usize,
+    /// Files whose contents are prepared (or need none), for progress.
     checked: usize,
     named: bool,
     /// Prepared files by number, while their passages are embedded.
@@ -282,6 +300,8 @@ impl<'a> Run<'a> {
             roots,
             report: IndexReport::default(),
             batch: Batch::default(),
+            batch_bytes: BATCH_BYTES,
+            snapshot_behind: false,
             documents: 0,
             checked: 0,
             named: false,
@@ -372,7 +392,7 @@ impl<'a> Run<'a> {
         self.report.chunks += pending.chunks.len();
         self.batch.bytes += pending.bytes();
         self.batch.pending.push(pending);
-        if self.batch.bytes >= BATCH_BYTES {
+        if self.batch.bytes >= self.batch_bytes {
             self.publish(None, false)?;
         }
         Ok(())
@@ -421,6 +441,7 @@ impl<'a> Run<'a> {
             snapshot::write_current(self.dir, &tx, self.identity, &after)?;
         }
         tx.commit()?;
+        self.snapshot_behind = !snapshot;
         self.report.updated += updated.len();
         self.report.removed += removed.len();
         self.report.generation = self.generation;
@@ -730,4 +751,33 @@ pub fn remove_roots(dir: &Path, removed: &[PathBuf], identity: &str) -> Result<u
     FullText::open_or_create(dir)?.apply(&store::read(dir)?, &before, &after, &[], &ids)?;
     snapshot::refresh(dir, identity)?;
     Ok(ids.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_run_whose_last_batch_filled_up_still_leaves_a_current_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        // Empty text has no passages, so it is staged without the model.
+        std::fs::write(home.path().join("blank.txt"), " ").unwrap();
+        std::fs::create_dir_all(dir.path().join("model")).unwrap();
+        std::fs::write(dir.path().join("model/manifest.json"), "{}").unwrap();
+        let mut model = Lazy::new(&dir.path().join("model"), 1).unwrap();
+        let roots = [home.path().to_owned()];
+        let report = index_in_batches(dir.path(), &roots, &mut model, &mut |_| {}, 0).unwrap();
+        assert_eq!((report.updated, report.failures.len()), (1, 0));
+
+        let written = || {
+            let meta = fs::metadata(dir.path().join("snapshot.bin")).unwrap();
+            (meta.ino(), meta.mtime_nsec())
+        };
+        let before = written();
+        let conn = store::read(dir.path()).unwrap();
+        snapshot::Snapshot::open(dir.path(), &conn, &model.identity).unwrap();
+        assert_eq!(written(), before, "the search had to rebuild the snapshot");
+    }
 }
