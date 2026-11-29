@@ -1,12 +1,18 @@
-//! An index run: walk the chosen folders, prepare what changed, publish it.
+//! An index run: walk the chosen folders, publish every name, then prepare what changed
+//! and publish it.
 //!
-//! Preparing (reading, extracting, chunking, embedding) happens outside any
-//! transaction, so a long run never blocks searches. Prepared files are published in
-//! batches of about [`BATCH_BYTES`]: each batch is one transaction that bumps the
-//! generation, followed by a full-text update. An interrupted run therefore keeps every
-//! finished batch, and the next run skips those files by size and modification time.
-//! Files that disappeared are removed only by the final publish, after the whole walk,
-//! because only then is it known what still exists.
+//! The walk comes first and is published on its own, so every file is findable by name
+//! within seconds, before any is read: new documents get a placeholder row marked
+//! [`PENDING`] until their contents are indexed. That first publish also removes files
+//! that disappeared, since only after the whole walk is it known what still exists.
+//!
+//! Preparing (reading, extracting, chunking) happens outside any transaction, so a long
+//! run never blocks searches; passages are embedded on worker threads meanwhile
+//! ([`Lazy`]). Prepared files are published in batches of about [`BATCH_BYTES`]: each
+//! batch is one transaction that bumps the generation and writes the matching
+//! `snapshot.bin`, followed by a full-text update. An interrupted run therefore keeps
+//! every finished batch, and the next run skips those files by size and modification
+//! time.
 
 use crate::{
     chunk::Chunk,
@@ -20,7 +26,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,6 +36,9 @@ use std::{
 /// large folders and keeping finished work if a run is interrupted.
 const BATCH_BYTES: usize = 256 * 1024 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+/// The hash of a placeholder row: a document found by the walk whose contents are not
+/// indexed yet. It never matches a real hash, so the next run prepares it.
+pub const PENDING: &str = "pending";
 
 /// What an index run did, printed as JSON by `rove index` when not on a terminal.
 #[derive(Debug, Default, Serialize)]
@@ -55,7 +64,9 @@ pub struct Status {
     pub changed: usize,
     /// Passages prepared so far.
     pub chunks: usize,
-    /// The walk is done and the final batch is being written.
+    /// The walk is published: every file is findable by name.
+    pub named: bool,
+    /// Everything is prepared and the final batch is being written.
     pub saving: bool,
     /// The file being checked.
     pub path: PathBuf,
@@ -76,7 +87,9 @@ pub fn index(
     let rules = Rules::new(&dir.canonicalize()?, store::excludes(&run.conn)?);
     let mut seen = HashSet::new();
     let mut unreadable = Vec::new();
-    let mut last_shown: Option<Instant> = None;
+    // Each walked file, and whether its contents still need preparing.
+    let mut walked = Vec::new();
+    let mut shown = Throttle::default();
     for root in run.roots.clone() {
         for item in walk::walk(&root, &rules) {
             let path = match item {
@@ -92,23 +105,50 @@ pub fn index(
                 continue;
             }
             run.report.files_seen += 1;
-            if last_shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
-                progress(&run.status(false, path.clone()));
-                last_shown = Some(Instant::now());
+            shown.call(|| progress(&run.status(false, path.clone())));
+            let contents = extract::supported(&path);
+            if contents {
+                run.name(&path)?;
+            } else {
+                run.visit(path.clone(), model)?;
             }
-            run.visit(path, model)?;
+            walked.push((path, contents));
         }
     }
-    progress(&run.status(true, PathBuf::new()));
     run.publish(Some(&Walked {
         old,
         seen: &seen,
         unreadable: &unreadable,
     }))?;
+    run.named = true;
+    for (path, contents) in walked {
+        run.checked += 1;
+        shown.call(|| progress(&run.status(false, path.clone())));
+        if contents {
+            run.visit(path, model)?;
+        }
+    }
+    run.drain(model)?;
+    progress(&run.status(true, PathBuf::new()));
+    if !run.batch.is_empty() {
+        run.publish(None)?;
+    }
     let mut report = run.finish();
-    snapshot::refresh(dir, &identity)?;
     report.elapsed_ms = crate::elapsed_ms(started);
     Ok(report)
+}
+
+/// Calls at most once per [`PROGRESS_EVERY`].
+#[derive(Default)]
+struct Throttle(Option<Instant>);
+
+impl Throttle {
+    fn call(&mut self, f: impl FnOnce()) {
+        if self.0.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+            f();
+            self.0 = Some(Instant::now());
+        }
+    }
 }
 
 /// A file ready to publish.
@@ -145,7 +185,24 @@ struct Batch {
     pending: Vec<Pending>,
     touched: Vec<(PathBuf, u64, u64)>,
     failed: Vec<(PathBuf, String)>,
+    /// New documents, to be findable by name before their contents are prepared.
+    named: Vec<(PathBuf, u64, u64)>,
     bytes: usize,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+            && self.touched.is_empty()
+            && self.failed.is_empty()
+            && self.named.is_empty()
+    }
+}
+
+/// A prepared file whose passages are being embedded.
+struct Embedding {
+    pending: Pending,
+    left: usize,
 }
 
 /// After the whole walk: what existed before, and what was seen, to detect removals.
@@ -174,6 +231,12 @@ struct Run<'a> {
     roots: Vec<PathBuf>,
     report: IndexReport,
     batch: Batch,
+    /// Files whose contents are prepared (or need none), for progress.
+    checked: usize,
+    named: bool,
+    /// Prepared files by number, while their passages are embedded.
+    embedding: HashMap<u64, Embedding>,
+    files_prepared: u64,
 }
 
 impl<'a> Run<'a> {
@@ -211,21 +274,43 @@ impl<'a> Run<'a> {
             roots,
             report: IndexReport::default(),
             batch: Batch::default(),
+            checked: 0,
+            named: false,
+            embedding: HashMap::new(),
+            files_prepared: 0,
         })
     }
 
     fn status(&self, saving: bool, path: PathBuf) -> Status {
         let r = &self.report;
         Status {
-            checked: r.files_seen,
-            changed: r.updated + self.batch.pending.len() + r.failures.len(),
+            checked: self.checked,
+            changed: r.updated + self.batch.pending.len() + self.embedding.len() + r.failures.len(),
             chunks: r.chunks,
+            named: self.named,
             saving,
             path,
         }
     }
 
-    /// Prepares one walked file and stages the result, publishing a full batch.
+    /// Stages a placeholder for a document the index has never seen, so its name is
+    /// searchable at the end of the walk.
+    fn name(&mut self, path: &Path) -> Result<()> {
+        let known = self
+            .conn
+            .prepare_cached("SELECT 1 FROM files WHERE path=?1")?
+            .exists([store::path_bytes(path)])?;
+        if !known && let Ok(meta) = fs::symlink_metadata(path) {
+            let modified = millis(&meta).unwrap_or(0);
+            self.batch
+                .named
+                .push((path.to_owned(), meta.len(), modified));
+        }
+        Ok(())
+    }
+
+    /// Prepares one walked file and stages the result, or queues its passages for
+    /// embedding; publishes whenever a batch is full.
     fn visit(&mut self, path: PathBuf, model: &mut Lazy) -> Result<()> {
         match prepare(&self.conn, self.dir, &path, model) {
             Ok(Prepared::Unchanged) => self.report.unchanged += 1,
@@ -233,21 +318,69 @@ impl<'a> Run<'a> {
                 self.report.unchanged += 1;
                 self.batch.touched.push((path, size, modified));
             }
+            Ok(Prepared::Changed(pending)) if pending.chunks.is_empty() => self.stage(*pending)?,
             Ok(Prepared::Changed(pending)) => {
-                self.report.chunks += pending.chunks.len();
-                self.batch.bytes += pending.bytes();
-                self.batch.pending.push(*pending);
-                if self.batch.bytes >= BATCH_BYTES {
-                    self.publish(None)?;
+                let file = self.files_prepared;
+                self.files_prepared += 1;
+                for (i, chunk) in pending.chunks.iter().enumerate() {
+                    model.submit(file << 32 | i as u64, chunk.embedding_text.clone())?;
+                }
+                let left = pending.chunks.len();
+                let pending = *pending;
+                self.embedding.insert(file, Embedding { pending, left });
+            }
+            Err(e) => self.fail(path, &e),
+        }
+        self.collect(model, false)
+    }
+
+    /// Stages files whose passages are all embedded, waiting for the rest if `wait`.
+    fn collect(&mut self, model: &Lazy, wait: bool) -> Result<()> {
+        while let Some((number, vector)) = model.finished(wait && !self.embedding.is_empty())? {
+            let file = number >> 32;
+            let Some(embedding) = self.embedding.get_mut(&file) else {
+                continue;
+            };
+            match vector {
+                Ok(vector) => {
+                    embedding.pending.vectors[(number & 0xffff_ffff) as usize] = vector;
+                    embedding.left -= 1;
+                    if embedding.left == 0 {
+                        let done = self.embedding.remove(&file).context("embedded file")?;
+                        self.stage(done.pending)?;
+                    }
+                }
+                Err(e) => {
+                    let failed = self.embedding.remove(&file).context("embedded file")?;
+                    self.fail(failed.pending.path, &e);
                 }
             }
-            Err(e) => {
-                let message = format!("{}: {e:#}", path.display());
-                self.report.failures.push(message.clone());
-                self.batch.failed.push((path, message));
+            if !wait && self.embedding.is_empty() {
+                break;
             }
         }
         Ok(())
+    }
+
+    /// Waits until every queued passage is embedded and staged.
+    fn drain(&mut self, model: &Lazy) -> Result<()> {
+        self.collect(model, true)
+    }
+
+    fn stage(&mut self, pending: Pending) -> Result<()> {
+        self.report.chunks += pending.chunks.len();
+        self.batch.bytes += pending.bytes();
+        self.batch.pending.push(pending);
+        if self.batch.bytes >= BATCH_BYTES {
+            self.publish(None)?;
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, path: PathBuf, error: &anyhow::Error) {
+        let message = format!("{}: {error:#}", path.display());
+        self.report.failures.push(message.clone());
+        self.batch.failed.push((path, message));
     }
 
     /// Writes the staged batch in one transaction and updates the full-text index.
@@ -265,6 +398,7 @@ impl<'a> Run<'a> {
         );
         let before = snapshot::key(&tx, self.identity)?;
         let updated = write_pending(&tx, batch.pending)?;
+        write_named(&tx, &batch.named)?;
         write_touched(&tx, &batch.touched)?;
         write_failed(&tx, &batch.failed)?;
         let removed = match walked {
@@ -275,7 +409,12 @@ impl<'a> Run<'a> {
         self.generation += 1;
         store::set(&tx, "model", self.identity)?;
         store::set(&tx, "generation", &self.generation.to_string())?;
+        // Written before the commit, so a search never finds a generation without its
+        // snapshot and rebuilds it inline; `publish_id` makes the key of a transaction
+        // that fails to commit unmatchable.
+        store::set(&tx, "publish_id", &publish_id())?;
         let after = snapshot::key(&tx, self.identity)?;
+        snapshot::write_current(self.dir, &tx, self.identity, &after)?;
         tx.commit()?;
         self.report.updated += updated.len();
         self.report.removed += removed.len();
@@ -338,7 +477,8 @@ fn prepare(conn: &Connection, dir: &Path, path: &Path, model: &mut Lazy) -> Resu
         }
         None => Extracted::default(),
     };
-    let (chunks, vectors) = embed(model, &body)?;
+    let chunks = chunk(model, &body)?;
+    let vectors = vec![Vec::new(); chunks.len()];
     Ok(Prepared::Changed(Box::new(Pending {
         path: path.to_owned(),
         hash,
@@ -350,8 +490,8 @@ fn prepare(conn: &Connection, dir: &Path, path: &Path, model: &mut Lazy) -> Resu
     })))
 }
 
-/// What the index holds for a file. A file with a recorded failure is never treated
-/// as unchanged, so it is retried.
+/// What the index holds for a file. A file with a recorded failure, or a placeholder,
+/// is never treated as unchanged, so it is retried.
 struct Indexed {
     hash: String,
     size: u64,
@@ -360,10 +500,11 @@ struct Indexed {
 
 fn indexed(conn: &Connection, path: &Path) -> Result<Option<Indexed>> {
     let sql = "SELECT hash, size, modified FROM files
-               WHERE path=?1 AND NOT EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)";
+               WHERE path=?1 AND hash != ?2
+                 AND NOT EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)";
     let row = conn
         .prepare_cached(sql)?
-        .query_row([store::path_bytes(path)], |r| {
+        .query_row(params![store::path_bytes(path), PENDING], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -381,11 +522,11 @@ fn indexed(conn: &Connection, path: &Path) -> Result<Option<Indexed>> {
     .transpose()
 }
 
-/// Splits `body` into passages and embeds them. The model is loaded on first use, so
-/// a run of files without text never loads it.
-fn embed(model: &mut Lazy, body: &Extracted) -> Result<(Vec<Chunk>, Vec<Vec<f32>>)> {
+/// Splits `body` into passages. The model is loaded on first use, so a run of files
+/// without text never loads it.
+fn chunk(model: &mut Lazy, body: &Extracted) -> Result<Vec<Chunk>> {
     if body.text.trim().is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
     let title: String = body
         .text
@@ -395,18 +536,15 @@ fn embed(model: &mut Lazy, body: &Extracted) -> Result<(Vec<Chunk>, Vec<Vec<f32>
         .chars()
         .take(100)
         .collect();
-    let model = model.get()?;
-    let chunks = model.chunker.chunk(body, &title)?;
-    if chunks.is_empty() {
-        return Ok((chunks, Vec::new()));
-    }
-    let texts: Vec<_> = chunks.iter().map(|c| c.embedding_text.clone()).collect();
-    let vectors = model.documents(&texts)?;
-    ensure!(
-        vectors.len() == chunks.len() && vectors.iter().all(|v| v.len() == DIM),
-        "embedding count mismatch"
-    );
-    Ok((chunks, vectors))
+    model.chunker()?.chunk(body, &title)
+}
+
+/// Unique to one publish attempt.
+fn publish_id() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}-{}", now.as_nanos(), std::process::id())
 }
 
 fn millis(meta: &fs::Metadata) -> Result<u64> {
@@ -464,6 +602,24 @@ fn write_pending(tx: &Transaction, pending: Vec<Pending>) -> Result<Vec<(i64, St
     Ok(updated)
 }
 
+fn write_named(tx: &Transaction, named: &[(PathBuf, u64, u64)]) -> Result<()> {
+    for (path, size, modified) in named {
+        tx.execute(
+            "INSERT OR IGNORE INTO files(path, display_path, ext, hash, size, modified, body, pages)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, '', '[]')",
+            params![
+                store::path_bytes(path),
+                path.to_string_lossy(),
+                extract::extension(path),
+                PENDING,
+                i64::try_from(*size)?,
+                i64::try_from(*modified)?
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn write_touched(tx: &Transaction, touched: &[(PathBuf, u64, u64)]) -> Result<()> {
     for (path, size, modified) in touched {
         tx.execute(
@@ -494,6 +650,10 @@ fn write_failed(tx: &Transaction, failed: &[(PathBuf, String)]) -> Result<()> {
                 i64::try_from(size)?,
                 i64::try_from(modified)?
             ],
+        )?;
+        tx.execute(
+            "UPDATE files SET hash='extraction-failed' WHERE path=?1 AND hash=?2",
+            params![store::path_bytes(path), PENDING],
         )?;
         tx.execute(
             "INSERT INTO failures VALUES(?1, ?2)

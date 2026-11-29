@@ -314,6 +314,11 @@ impl Snapshot {
         read(&dir.join(FILE_NAME), &key)
     }
 }
+/// Writes the cache for the generation `conn` is about to commit, whose key is `key`.
+pub fn write_current(dir: &Path, conn: &Connection, identity: &str, key: &str) -> Result<()> {
+    write(dir, key, &Snapshot::load(conn, identity)?)
+}
+
 /// Rebuild the cache for the current generation (after `rove index` commits).
 pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
     let conn = store::read(dir)?;
@@ -328,6 +333,7 @@ pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
 /// Identifies one published generation of the database for derived indexes.
 pub fn key(conn: &Connection, identity: &str) -> Result<String> {
     let generation = store::get(conn, "generation")?.context("missing generation")?;
+    let publish = store::get(conn, "publish_id")?.unwrap_or_default();
     // Rowid maxima are O(log n); every publish also bumps the generation.
     let max = |table: &str| -> Result<i64> {
         Ok(conn.query_row(
@@ -337,7 +343,7 @@ pub fn key(conn: &Connection, identity: &str) -> Result<String> {
         )?)
     };
     Ok(format!(
-        "{FORMAT}|{}|{identity}|{generation}|{}|{}",
+        "{FORMAT}|{}|{identity}|{generation}|{publish}|{}|{}",
         store::SCHEMA,
         max("files")?,
         max("chunks")?,

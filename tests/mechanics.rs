@@ -493,3 +493,50 @@ fn equal_text_scores_rank_by_file_whatever_order_files_were_indexed() {
         assert_eq!(hits[0].file, 0, "indexed in order {order:?}");
     }
 }
+
+#[test]
+fn every_name_is_published_before_any_contents_and_placeholders_are_never_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("notes.txt"), "the lease ends in May").unwrap();
+    std::fs::write(home.path().join("photo.jpg"), [0xff, 0xd8]).unwrap();
+    // A manifest without model files: the identity is known, preparing contents fails.
+    std::fs::create_dir_all(dir.path().join("model")).unwrap();
+    std::fs::write(dir.path().join("model/manifest.json"), "{}").unwrap();
+    let mut model = rove::model::Lazy::new(&dir.path().join("model"), 1).unwrap();
+    let hashes = |dir: &Path| -> Vec<(String, String)> {
+        let c = store::read(dir).unwrap();
+        let mut s = c
+            .prepare("SELECT display_path, hash FROM files ORDER BY path")
+            .unwrap();
+        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(|r| {
+            let (path, hash): (String, String) = r.unwrap();
+            (path.rsplit('/').next().unwrap().to_owned(), hash)
+        })
+        .collect()
+    };
+    let mut named = Vec::new();
+    let roots = [home.path().to_owned()];
+    let report = rove::ingest::index(dir.path(), &roots, &mut model, &mut |s| {
+        if s.named && named.is_empty() {
+            named = hashes(dir.path());
+        }
+    })
+    .unwrap();
+    assert_eq!(named[0], ("notes.txt".into(), rove::ingest::PENDING.into()));
+    assert_eq!(named[1].0, "photo.jpg");
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+
+    let c = store::open(dir.path()).unwrap();
+    c.execute("DELETE FROM failures", []).unwrap();
+    c.execute("UPDATE files SET hash=?1", [rove::ingest::PENDING])
+        .unwrap();
+    drop(c);
+    let report = rove::ingest::index(dir.path(), &roots, &mut model, &mut |_| {}).unwrap();
+    assert_eq!(
+        report.failures.len(),
+        1,
+        "the placeholder was prepared again"
+    );
+}

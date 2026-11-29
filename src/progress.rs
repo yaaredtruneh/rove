@@ -143,6 +143,9 @@ fn time_line(s: &Status, ratio: Option<f64>, elapsed: Duration) -> Line<'static>
     if let Some(left) = left {
         spans.extend(["  ·  about ".fg(DIM), clock(left).bold(), " left".fg(DIM)]);
     }
+    if s.named {
+        spans.push("  ·  every file is findable by name".fg(DIM));
+    }
     Line::from(spans)
 }
 
@@ -171,6 +174,7 @@ mod tests {
             checked: 1234,
             changed: 56,
             chunks: 789,
+            named: true,
             saving: false,
             path: "/Users/me/Documents/lease.pdf".into(),
         };
@@ -192,7 +196,7 @@ mod tests {
         for expected in [
             "50%",
             "1,234 of 2,468 files checked",
-            "about 0:30 left",
+            "about 0:30 left  ·  every file is findable by name",
             "~/Documents/lease.pdf",
         ] {
             assert!(screen.contains(expected), "missing {expected:?}");

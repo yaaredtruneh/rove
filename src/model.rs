@@ -16,8 +16,10 @@ use std::{
     fmt::Write,
     fs,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -100,38 +102,121 @@ pub struct Model {
     pub identity: String,
 }
 
-/// Defers the ~0.5–3 s model load until something actually needs embedding,
-/// so an index run with no changed files never pays it.
+/// Embeds an index run's passages on worker threads, each with its own model, one
+/// passage at a time: batching pads every passage to the longest, which costs more than
+/// it saves. Workers start on first use, so a run with no changed files never loads the
+/// model.
 pub struct Lazy {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     threads: usize,
+    workers: usize,
     pub identity: String,
-    model: Option<Model>,
+    pool: Option<Pool>,
 }
+
+/// A passage's number in the run, and its vector or why it has none.
+pub type Embedded = (u64, Result<Vec<f32>>);
+
+struct Pool {
+    chunker: Chunker,
+    jobs: mpsc::SyncSender<(u64, String)>,
+    done: mpsc::Receiver<Embedded>,
+}
+
 impl Lazy {
-    /// Reads only the manifest, which is enough to know the identity.
+    /// Reads only the manifest, which is enough to know the identity. Each worker's
+    /// model runs on `threads` threads; there are as many workers as fit the cores,
+    /// at most four, since each holds its own copy of the model (~200 MB).
     pub fn new(dir: &Path, threads: usize) -> Result<Self> {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
         Ok(Self {
             dir: dir.to_owned(),
             threads,
+            workers: (cores / threads.max(1)).clamp(1, 4),
             identity: identity(dir)?,
-            model: None,
+            pool: None,
         })
     }
 
-    /// The model, loading it on first use.
-    pub fn get(&mut self) -> Result<&mut Model> {
-        if self.model.is_none() {
-            let model = Model::load(&self.dir, self.threads)?;
-            ensure!(
-                model.identity == self.identity,
-                "model changed while loading"
-            );
-            self.model = Some(model);
+    fn pool(&mut self) -> Result<&mut Pool> {
+        if self.pool.is_none() {
+            let pool = Pool::start(&self.dir, self.threads, self.workers, &self.identity)?;
+            self.pool = Some(pool);
         }
-        self.model.as_mut().context("model not loaded")
+        self.pool.as_mut().context("model not loaded")
+    }
+
+    /// The model's chunker, starting the workers on first use.
+    pub fn chunker(&mut self) -> Result<&Chunker> {
+        Ok(&self.pool()?.chunker)
+    }
+
+    /// Queues a passage, waiting while the workers are busy.
+    pub fn submit(&mut self, number: u64, text: String) -> Result<()> {
+        let pool = self.pool()?;
+        pool.jobs
+            .send((number, text))
+            .map_err(|_| anyhow::anyhow!("embedding workers stopped"))
+    }
+
+    /// A finished passage, waiting for one if `wait`.
+    pub fn finished(&self, wait: bool) -> Result<Option<Embedded>> {
+        let Some(pool) = &self.pool else {
+            return Ok(None);
+        };
+        let stopped = || anyhow::anyhow!("embedding workers stopped");
+        if wait {
+            return pool.done.recv().map(Some).map_err(|_| stopped());
+        }
+        match pool.done.try_recv() {
+            Ok(done) => Ok(Some(done)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(stopped()),
+        }
     }
 }
+
+impl Pool {
+    /// Loads a model per worker, in parallel, and fails if any load fails.
+    fn start(dir: &Path, threads: usize, workers: usize, identity: &str) -> Result<Self> {
+        let (jobs, queue) = mpsc::sync_channel::<(u64, String)>(workers * 4);
+        let queue = Arc::new(Mutex::new(queue));
+        let (finished, done) = mpsc::channel();
+        let (ready, loaded) = mpsc::channel();
+        for _ in 0..workers {
+            let (queue, finished, ready) = (Arc::clone(&queue), finished.clone(), ready.clone());
+            let dir = dir.to_owned();
+            thread::spawn(move || {
+                let mut model = match Model::load(&dir, threads) {
+                    Ok(model) => model,
+                    Err(e) => return drop(ready.send(Err(e))),
+                };
+                let _ = ready.send(Ok((model.chunker.clone(), model.identity.clone())));
+                drop(ready);
+                // Holding the lock while waiting hands each passage to one idle worker.
+                while let Some((number, text)) = queue.lock().ok().and_then(|q| q.recv().ok()) {
+                    let vector = model.documents(&[text]).map(|mut v| v.remove(0));
+                    if finished.send((number, vector)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(ready);
+        let mut chunker = None;
+        for worker in loaded {
+            let (worker_chunker, worker_identity) = worker?;
+            ensure!(worker_identity == identity, "model changed while loading");
+            chunker.get_or_insert(worker_chunker);
+        }
+        Ok(Self {
+            chunker: chunker.context("no embedding workers")?,
+            jobs,
+            done,
+        })
+    }
+}
+
 /// The identity of the model in `dir`, from its manifest alone.
 pub fn identity(dir: &Path) -> Result<String> {
     let manifest = fs::read(dir.join("manifest.json"))
