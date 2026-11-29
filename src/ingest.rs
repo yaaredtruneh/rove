@@ -58,7 +58,7 @@ pub struct IndexReport {
 /// Progress of an index run, reported at most every 100 ms and once before saving.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
-    /// Files walked so far.
+    /// Files whose contents are checked so far.
     pub checked: usize,
     /// New, changed or failed files among them.
     pub changed: usize,
@@ -87,7 +87,7 @@ pub fn index(
     let rules = Rules::new(&dir.canonicalize()?, store::excludes(&run.conn)?);
     let mut seen = HashSet::new();
     let mut unreadable = Vec::new();
-    // Each walked file, and whether its contents still need preparing.
+    // Walked documents, whose contents are prepared after every name is published.
     let mut walked = Vec::new();
     let mut shown = Throttle::default();
     for root in run.roots.clone() {
@@ -109,29 +109,29 @@ pub fn index(
             let contents = extract::supported(&path);
             if contents {
                 run.name(&path)?;
+                walked.push(path);
             } else {
-                run.visit(path.clone(), model)?;
+                run.checked += 1;
+                run.visit(path, model)?;
             }
-            walked.push((path, contents));
         }
     }
-    run.publish(Some(&Walked {
+    let gone = Walked {
         old,
         seen: &seen,
         unreadable: &unreadable,
-    }))?;
+    };
+    run.publish(Some(&gone), true)?;
     run.named = true;
-    for (path, contents) in walked {
+    for path in walked {
         run.checked += 1;
         shown.call(|| progress(&run.status(false, path.clone())));
-        if contents {
-            run.visit(path, model)?;
-        }
+        run.visit(path, model)?;
     }
-    run.drain(model)?;
+    run.collect(model, true)?;
     progress(&run.status(true, PathBuf::new()));
     if !run.batch.is_empty() {
-        run.publish(None)?;
+        run.publish(None, true)?;
     }
     let mut report = run.finish();
     report.elapsed_ms = crate::elapsed_ms(started);
@@ -236,7 +236,6 @@ struct Run<'a> {
     named: bool,
     /// Prepared files by number, while their passages are embedded.
     embedding: HashMap<u64, Embedding>,
-    files_prepared: u64,
 }
 
 impl<'a> Run<'a> {
@@ -277,7 +276,6 @@ impl<'a> Run<'a> {
             checked: 0,
             named: false,
             embedding: HashMap::new(),
-            files_prepared: 0,
         })
     }
 
@@ -320,8 +318,7 @@ impl<'a> Run<'a> {
             }
             Ok(Prepared::Changed(pending)) if pending.chunks.is_empty() => self.stage(*pending)?,
             Ok(Prepared::Changed(pending)) => {
-                let file = self.files_prepared;
-                self.files_prepared += 1;
+                let file = model.number_file();
                 for (i, chunk) in pending.chunks.iter().enumerate() {
                     model.submit(file << 32 | i as u64, chunk.embedding_text.clone())?;
                 }
@@ -355,16 +352,8 @@ impl<'a> Run<'a> {
                     self.fail(failed.pending.path, &e);
                 }
             }
-            if !wait && self.embedding.is_empty() {
-                break;
-            }
         }
         Ok(())
-    }
-
-    /// Waits until every queued passage is embedded and staged.
-    fn drain(&mut self, model: &Lazy) -> Result<()> {
-        self.collect(model, true)
     }
 
     fn stage(&mut self, pending: Pending) -> Result<()> {
@@ -372,7 +361,7 @@ impl<'a> Run<'a> {
         self.batch.bytes += pending.bytes();
         self.batch.pending.push(pending);
         if self.batch.bytes >= BATCH_BYTES {
-            self.publish(None)?;
+            self.publish(None, false)?;
         }
         Ok(())
     }
@@ -384,8 +373,10 @@ impl<'a> Run<'a> {
     }
 
     /// Writes the staged batch in one transaction and updates the full-text index.
-    /// With `walked`, also removes files that disappeared from the roots.
-    fn publish(&mut self, walked: Option<&Walked>) -> Result<()> {
+    /// With `walked`, also removes files that disappeared from the roots. With
+    /// `snapshot`, also writes the snapshot, so the daemon need not rebuild it; that
+    /// costs O(index) under the write lock, so batches in between leave it to the daemon.
+    fn publish(&mut self, walked: Option<&Walked>, snapshot: bool) -> Result<()> {
         let batch = std::mem::take(&mut self.batch);
         let tx = self
             .conn
@@ -414,7 +405,9 @@ impl<'a> Run<'a> {
         // that fails to commit unmatchable.
         store::set(&tx, "publish_id", &publish_id())?;
         let after = snapshot::key(&tx, self.identity)?;
-        snapshot::write_current(self.dir, &tx, self.identity, &after)?;
+        if snapshot {
+            snapshot::write_current(self.dir, &tx, self.identity, &after)?;
+        }
         tx.commit()?;
         self.report.updated += updated.len();
         self.report.removed += removed.len();

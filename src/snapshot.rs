@@ -48,7 +48,8 @@ pub struct File {
     pub modified: u64,
     /// BLAKE3 of the contents, or `metadata:size:modified` for unread formats.
     pub hash: String,
-    /// The last index attempt failed; what is indexed is an older version.
+    /// The last index attempt failed, or the contents are not read yet; what is indexed
+    /// is an older version, or only the name.
     pub stale: bool,
     /// Byte offsets of PDF page starts in the extracted text.
     pub pages: Vec<usize>,
@@ -254,10 +255,11 @@ impl Snapshot {
         let mut ids = HashMap::new();
         let mut stmt = conn.prepare(
             "SELECT id, path, ext, size, modified, hash, pages,
-                    EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
+                    hash = ?1
+                    OR EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
              FROM files ORDER BY path",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([crate::ingest::PENDING])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             ids.insert(id, files.len());

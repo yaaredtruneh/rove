@@ -540,3 +540,37 @@ fn every_name_is_published_before_any_contents_and_placeholders_are_never_skippe
         "the placeholder was prepared again"
     );
 }
+
+#[test]
+fn a_document_not_read_yet_is_found_by_name_as_stale_from_the_indexers_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("lease notes.txt"), "the lease ends in May").unwrap();
+    std::fs::create_dir_all(dir.path().join("model")).unwrap();
+    std::fs::write(dir.path().join("model/manifest.json"), "{}").unwrap();
+    let mut model = rove::model::Lazy::new(&dir.path().join("model"), 1).unwrap();
+    let identity = model.identity.clone();
+    let written = |dir: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(dir.join("snapshot.bin")).unwrap();
+        (meta.ino(), meta.mtime_nsec())
+    };
+    let mut found = None;
+    let roots = [home.path().to_owned()];
+    rove::ingest::index(dir.path(), &roots, &mut model, &mut |s| {
+        if s.named && found.is_none() {
+            let before = written(dir.path());
+            let c = store::read(dir.path()).unwrap();
+            let s = Snapshot::open(dir.path(), &c, &identity).unwrap();
+            assert_eq!(
+                written(dir.path()),
+                before,
+                "the daemon rebuilt the snapshot"
+            );
+            let hits = search::names(&s, "lease", &[true], 10);
+            found = Some(hits.first().map(|h| s.files[h.file].stale));
+        }
+    })
+    .unwrap();
+    assert_eq!(found, Some(Some(true)));
+}

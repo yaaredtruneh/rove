@@ -144,7 +144,7 @@ fn time_line(s: &Status, ratio: Option<f64>, elapsed: Duration) -> Line<'static>
         spans.extend(["  ·  about ".fg(DIM), clock(left).bold(), " left".fg(DIM)]);
     }
     if s.named {
-        spans.push("  ·  every file is findable by name".fg(DIM));
+        spans.push("  ·  every name is indexed".fg(DIM));
     }
     Line::from(spans)
 }
@@ -196,7 +196,7 @@ mod tests {
         for expected in [
             "50%",
             "1,234 of 2,468 files checked",
-            "about 0:30 left  ·  every file is findable by name",
+            "about 0:30 left  ·  every name is indexed",
             "~/Documents/lease.pdf",
         ] {
             assert!(screen.contains(expected), "missing {expected:?}");

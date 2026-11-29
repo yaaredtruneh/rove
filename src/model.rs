@@ -7,7 +7,7 @@
 //! with, and refuses to mix vectors from another model or chunker.
 
 use crate::chunk::Chunker;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use fastembed::{
     AutoDevicePolicy, InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles,
     UserDefinedEmbeddingModel,
@@ -16,6 +16,7 @@ use std::{
     fmt::Write,
     fs,
     os::unix::fs::MetadataExt,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, mpsc},
@@ -112,6 +113,9 @@ pub struct Lazy {
     workers: usize,
     pub identity: String,
     pool: Option<Pool>,
+    /// Files numbered so far; numbers never repeat, so a result left in the pool from
+    /// an earlier run cannot be taken for a file of this one.
+    files: u64,
 }
 
 /// A passage's number in the run, and its vector or why it has none.
@@ -135,6 +139,7 @@ impl Lazy {
             workers: (cores / threads.max(1)).clamp(1, 4),
             identity: identity(dir)?,
             pool: None,
+            files: 0,
         })
     }
 
@@ -149,6 +154,12 @@ impl Lazy {
     /// The model's chunker, starting the workers on first use.
     pub fn chunker(&mut self) -> Result<&Chunker> {
         Ok(&self.pool()?.chunker)
+    }
+
+    /// A new number for a file whose passages are submitted.
+    pub fn number_file(&mut self) -> u64 {
+        self.files += 1;
+        self.files
     }
 
     /// Queues a passage, waiting while the workers are busy.
@@ -195,7 +206,12 @@ impl Pool {
                 drop(ready);
                 // Holding the lock while waiting hands each passage to one idle worker.
                 while let Some((number, text)) = queue.lock().ok().and_then(|q| q.recv().ok()) {
-                    let vector = model.documents(&[text]).map(|mut v| v.remove(0));
+                    // A panic must still answer, or the indexer waits for this passage forever.
+                    let embedded =
+                        panic::catch_unwind(AssertUnwindSafe(|| model.documents(&[text])));
+                    let vector = embedded
+                        .unwrap_or_else(|_| Err(anyhow!("the model crashed on this passage")))
+                        .map(|mut v| v.remove(0));
                     if finished.send((number, vector)).is_err() {
                         return;
                     }
