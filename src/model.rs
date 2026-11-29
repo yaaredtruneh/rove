@@ -207,11 +207,14 @@ impl Pool {
                 // Holding the lock while waiting hands each passage to one idle worker.
                 while let Some((number, text)) = queue.lock().ok().and_then(|q| q.recv().ok()) {
                     // A panic must still answer, or the indexer waits for this passage forever.
-                    let embedded =
-                        panic::catch_unwind(AssertUnwindSafe(|| model.documents(&[text])));
+                    let embedded = panic::catch_unwind(AssertUnwindSafe(|| {
+                        model
+                            .documents(&[text])?
+                            .pop()
+                            .context("the model returned no vector")
+                    }));
                     let vector = embedded
-                        .unwrap_or_else(|_| Err(anyhow!("the model crashed on this passage")))
-                        .map(|mut v| v.remove(0));
+                        .unwrap_or_else(|_| Err(anyhow!("the model crashed on this passage")));
                     if finished.send((number, vector)).is_err() {
                         return;
                     }

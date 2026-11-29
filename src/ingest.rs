@@ -58,7 +58,12 @@ pub struct IndexReport {
 /// Progress of an index run, reported at most every 100 ms and once before saving.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
-    /// Files whose contents are checked so far.
+    /// Files found by the walk so far.
+    pub walked: usize,
+    /// Documents (files with contents to read) among them.
+    pub documents: usize,
+    /// Files whose contents are checked so far: other files during the walk, then
+    /// documents.
     pub checked: usize,
     /// New, changed or failed files among them.
     pub changed: usize,
@@ -110,6 +115,7 @@ pub fn index(
             if contents {
                 run.name(&path)?;
                 walked.push(path);
+                run.documents += 1;
             } else {
                 run.checked += 1;
                 run.visit(path, model)?;
@@ -133,6 +139,8 @@ pub fn index(
     if !run.batch.is_empty() {
         run.publish(None, true)?;
     }
+    // A batch published as it filled up may have been the last one.
+    snapshot::refresh(dir, &identity)?;
     let mut report = run.finish();
     report.elapsed_ms = crate::elapsed_ms(started);
     Ok(report)
@@ -232,6 +240,7 @@ struct Run<'a> {
     report: IndexReport,
     batch: Batch,
     /// Files whose contents are prepared (or need none), for progress.
+    documents: usize,
     checked: usize,
     named: bool,
     /// Prepared files by number, while their passages are embedded.
@@ -273,6 +282,7 @@ impl<'a> Run<'a> {
             roots,
             report: IndexReport::default(),
             batch: Batch::default(),
+            documents: 0,
             checked: 0,
             named: false,
             embedding: HashMap::new(),
@@ -282,6 +292,8 @@ impl<'a> Run<'a> {
     fn status(&self, saving: bool, path: PathBuf) -> Status {
         let r = &self.report;
         Status {
+            walked: r.files_seen,
+            documents: self.documents,
             checked: self.checked,
             changed: r.updated + self.batch.pending.len() + self.embedding.len() + r.failures.len(),
             chunks: r.chunks,

@@ -573,4 +573,11 @@ fn a_document_not_read_yet_is_found_by_name_as_stale_from_the_indexers_snapshot(
     })
     .unwrap();
     assert_eq!(found, Some(Some(true)));
+    let before = written(dir.path());
+    Snapshot::open(dir.path(), &store::read(dir.path()).unwrap(), &identity).unwrap();
+    assert_eq!(
+        written(dir.path()),
+        before,
+        "the last snapshot is current too"
+    );
 }
