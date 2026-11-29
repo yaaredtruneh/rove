@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rove today: what the user sees, what happens underneath</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/black.css">
+<style>
+  :root { --r-main-font-size: 30px; --r-heading-font-weight: 700; --r-heading-text-transform: none; }
+  .reveal h1, .reveal h2, .reveal h3 { letter-spacing: -0.02em; }
+  .reveal h2 { font-size: 1.5em; }
+  .reveal .user { color: #7fd1ff; font-weight: 700; }
+  .reveal .bad { color: #ff7b72; }
+  .reveal .good { color: #7ee787; }
+  .reveal .dim { color: #8b949e; }
+  .reveal small, .reveal .note { font-size: 0.55em; color: #8b949e; }
+  .reveal table { font-size: 0.62em; margin: 0.4em auto; }
+  .reveal table th, .reveal table td { padding: 0.25em 0.6em; border-bottom: 1px solid #30363d; }
+  .reveal ul, .reveal ol { font-size: 0.8em; }
+  .reveal li { margin: 0.25em 0; }
+  .reveal code { background: #161b22; padding: 0.05em 0.3em; border-radius: 4px; font-size: 0.85em; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2em; text-align: left; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 0.6em 0.8em; font-size: 0.72em; }
+  .card h4 { margin: 0 0 0.3em; font-size: 1.05em; }
+  .bar { display: flex; height: 2.1em; border-radius: 8px; overflow: hidden; margin: 0.5em 0 0.2em;
+         font-size: 0.5em; font-weight: 700; color: #0d1117; }
+  .bar > div { display: flex; align-items: center; justify-content: center; white-space: nowrap;
+               overflow: hidden; padding: 0 0.3em; }
+  .scale { display: flex; justify-content: space-between; font-size: 0.45em; color: #8b949e; }
+  .label { font-size: 0.55em; text-align: left; color: #c9d1d9; margin-top: 0.8em; }
+  .c1 { background: #ff7b72; } .c2 { background: #ffa657; } .c3 { background: #d2a8ff; }
+  .c4 { background: #79c0ff; } .c5 { background: #7ee787; } .c6 { background: #484f58; color: #c9d1d9; }
+  .big { font-size: 2.6em; font-weight: 800; line-height: 1; }
+  .flow { font-size: 0.62em; text-align: left; }
+  .flow div { padding: 0.25em 0.6em; border-left: 3px solid #30363d; margin: 0.15em 0; }
+  .flow b { color: #7fd1ff; }
+</style>
+</head>
+<body>
+<div class="reveal"><div class="slides">
+
+<section>
+  <h1>Rove, today</h1>
+  <p>What the user experiences, and what happens underneath</p>
+  <p class="note">All numbers measured 2026-11-29 on TREC-COVID (171,332 files, 247,536 passages),
+  Linux VM, 4-core Xeon, 16 GB, release build. Estimates are marked as such.</p>
+</section>
+
+<section>
+  <h2>The bar: stupid fast</h2>
+  <table>
+    <tr><th>What the user feels</th><th>Target</th><th>Today</th></tr>
+    <tr><td>Type → filename results</td><td>p95 ≤ 10 ms</td><td class="good">0.4 ms</td></tr>
+    <tr><td>Type → full results (meaning + words + names)</td><td>p95 ≤ 50 ms</td><td class="good">23 ms</td></tr>
+    <tr><td>Open Rove → first results</td><td>≤ 300 ms</td><td class="bad">1.2 s (warm) · 2.2 s after reboot</td></tr>
+    <tr><td>Rove sitting in the background</td><td>≤ 150 MB</td><td class="bad">~335 MB</td></tr>
+  </table>
+  <p class="fragment">Searching is fast. <span class="bad">Starting</span> and <span class="bad">staying resident</span> are not.</p>
+</section>
+
+<section>
+  <h2>The user's day, five moments</h2>
+  <ol>
+    <li><span class="user">I point Rove at my folders</span>: indexing</li>
+    <li><span class="user">I open Rove</span>: the daemon starts</li>
+    <li><span class="user">I type</span>: one search per keystroke</li>
+    <li><span class="user">I change a file</span>: the index moves on</li>
+    <li><span class="user">I forget about it</span>: it stays in memory</li>
+  </ol>
+</section>
+
+<section>
+  <h2><span class="user">1 · "I point Rove at my folders"</span></h2>
+  <div class="flow">
+    <div><b>Walk</b>: every file and folder, skipping build folders, symlink loops, unreadable paths</div>
+    <div><b>Extract</b>: text from PDF, DOCX, Markdown, text (in a sandboxed child process)</div>
+    <div><b>Chunk</b>: split text into passages</div>
+    <div><b>Embed</b>: each passage runs through the model (bge-small, 384 numbers) <span class="bad">← the slow part</span></div>
+    <div><b>Store</b>: SQLite (source of truth) + full-text index + <code>snapshot.bin</code> (vectors laid out for mapping)</div>
+  </div>
+  <table>
+    <tr><th>Tree</th><th>Time</th></tr>
+    <tr><td>200k files, mostly photos/zips (names only), 4k text</td><td>74 s (Linux) · 221 s (CI Mac)</td></tr>
+    <tr><td>171k text documents → 248k passages</td><td>121 min on 4 cores</td></tr>
+  </table>
+  <p class="note">Names are cheap; meaning is expensive. Today names wait for meaning (no names-first pass yet).</p>
+</section>
+
+<section>
+  <h2><span class="user">2 · "I open Rove"</span></h2>
+  <p style="font-size:0.7em">The screen says <em>"Starting Rove (loading the model and index)…"</em> and shows <b>nothing</b> until all of this finishes:</p>
+  <div class="label">Warm (opened before since boot): 1.15 s to ready</div>
+  <div class="bar">
+    <div class="c1" style="flex:259">re-hash model 0.26 s</div>
+    <div class="c2" style="flex:402">build model session 0.40 s</div>
+    <div class="c4" style="flex:71">files 0.07</div>
+    <div class="c3" style="flex:389">rebuild name index 0.39 s</div>
+    <div class="c6" style="flex:30">·</div>
+  </div>
+  <div class="label">After a reboot (cold disk cache): 1.66 s to ready, then the first search takes 0.51 s more</div>
+  <div class="bar">
+    <div class="c1" style="flex:379">re-hash 0.38 s</div>
+    <div class="c2" style="flex:632">model session 0.63 s</div>
+    <div class="c4" style="flex:73">files</div>
+    <div class="c3" style="flex:404">name index 0.40 s</div>
+    <div class="c6" style="flex:170">·</div>
+    <div class="c5" style="flex:509">1st search 0.51 s</div>
+  </div>
+  <div class="scale"><span>0</span><span>2.2 s</span></div>
+  <p class="fragment" style="font-size:0.7em">Filename results need <b>none</b> of the model work, but they wait for all of it.</p>
+</section>
+
+<section>
+  <h2>Why do we keep re-hashing?</h2>
+  <div class="cols">
+    <div class="card">
+      <h4>What happens</h4>
+      Every start, <code>Model::load</code> reads all five model files (133 MB) and BLAKE3-hashes them
+      against the manifest written at download.
+      <br><br><span class="bad">0.15–0.38 s, every single start</span>, to re-prove something proven at download.
+    </div>
+    <div class="card">
+      <h4>Why it exists</h4>
+      A changed or corrupt model doesn't crash: it silently produces <b>wrong vectors</b>, i.e. wrong results.
+      "A bad result is a bug", so the check is right. Doing it <b>every start</b> is not.
+    </div>
+  </div>
+  <div class="card fragment" style="margin-top:0.8em;text-align:left">
+    <h4 class="good">Fix</h4>
+    Hash once at download. On start, compare size + modification time (+ inode) against what was hashed;
+    re-hash only if they changed, or verify in the background after the socket is open.
+    <b>Saves 0.15–0.38 s.</b>
+  </div>
+</section>
+
+<section>
+  <h2>"Isn't the vector database just there?"</h2>
+  <p><span class="big good">8 µs</span><br><span style="font-size:0.7em">to map the 500 MB vector file. Yes, it's just there.</span></p>
+  <div class="cols fragment">
+    <div class="card">
+      <h4>But: the first searches pay for it</h4>
+      Mapping is free; <b>reading</b> pages is not. The first search scans every passage's codes, pulling pages off disk:
+      <table>
+        <tr><th></th><th>cold</th><th>warm</th></tr>
+        <tr><td>1st search</td><td class="bad">509 ms</td><td>83 ms</td></tr>
+        <tr><td>2nd</td><td class="bad">261 ms</td><td>28 ms</td></tr>
+        <tr><td>3rd</td><td>34 ms</td><td>26 ms</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h4>And: the slow "index load" isn't vectors</h4>
+      It's the <b>filename index</b>, rebuilt from scratch on every start by re-tokenizing all 171k names
+      (Unicode folding, word splits, initials): <span class="bad">0.39 s</span>.
+      <br><br>Also: vectors are on disk <b>twice</b>, in SQLite (838 MB total) and in <code>snapshot.bin</code> (466 MB of it vectors).
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="user">3 · "I type a letter"</span></h2>
+  <p style="font-size:0.65em">Each keystroke = one request over a local socket. Branches run in parallel, then merge:</p>
+  <table>
+    <tr><th>Branch</th><th>What it does</th><th>Time (248k passages)</th></tr>
+    <tr><td>Names</td><td>match words, prefixes, typos, initials in file names</td><td class="good">0.1 ms</td></tr>
+    <tr><td>Words</td><td>full-text index (Tantivy, BM25)</td><td class="good">4 ms</td></tr>
+    <tr><td>Meaning: embed</td><td>run the query through the model</td><td>7 ms</td></tr>
+    <tr><td>Meaning: scan</td><td>compare against every passage (int8 codes, then exact rescoring)</td><td>18 ms</td></tr>
+    <tr><td>Merge</td><td>fuse rankings, pick the passage to highlight</td><td class="good">1 ms</td></tr>
+  </table>
+  <p style="font-size:0.7em">Total: <b class="good">p50 18 ms · p95 23 ms</b>. Meaning beats words: nDCG@10 0.77 hybrid vs 0.58 BM25.</p>
+  <p class="note">The scan is linear in passages: an estimated ~75 ms at 1M, above the 50 ms target. Not measured: the benchmark tool stops at 100k.</p>
+</section>
+
+<section>
+  <h2><span class="user">4 · "I change a file"</span></h2>
+  <div class="flow">
+    <div><b>Indexer</b> commits a new generation to SQLite and rewrites <code>snapshot.bin</code> (the whole file)</div>
+    <div><b>Next keystroke</b>: the daemon sees the new generation and reloads <em>inside that search</em></div>
+    <div><b>Reload</b> = decode file list + <span class="bad">rebuild the name index</span> → that keystroke stalls <span class="bad">~0.4 s</span></div>
+  </div>
+  <p class="fragment" style="font-size:0.7em">Rare today (manual <code>rove index</code>). With the planned file watcher it happens
+  <span class="bad">after every save</span>.</p>
+</section>
+
+<section>
+  <h2><span class="user">5 · "I forget about it"</span></h2>
+  <p style="font-size:0.7em">The daemon stays resident. Memory it can't give back (anonymous):</p>
+  <div class="bar" style="height:2.6em">
+    <div class="c2" style="flex:207">model weights + runtime 207 MB</div>
+    <div class="c3" style="flex:57">files + names 57</div>
+    <div class="c1" style="flex:70">allocator 70</div>
+  </div>
+  <div class="scale" style="position:relative"><span>0</span>
+    <span style="position:absolute;left:44.8%;border-left:2px solid #c9d1d9;padding-left:4px">150 MB target</span>
+    <span>~335 MB</span></div>
+  <ul>
+    <li><b>Model</b>: 133 MB of weights <em>copied</em> onto the heap, plus runtime buffers. Held 24/7 for a branch used only while typing.</li>
+    <li><b>Files + names</b>: every path, extension, size, date, and content hash (unused by search) as separate heap strings, plus the name index.</li>
+    <li><b>Allocator</b>: each search spawns fresh threads, and glibc gives each its own arena. +70 MB after 30 searches, then flat (not a leak). With <code>MALLOC_ARENA_MAX=2</code>: +25 MB.</li>
+  </ul>
+  <p class="note">Plus ~200 MB of mapped vector pages after searching. Those are reclaimable, and the target allows them.</p>
+</section>
+
+<section>
+  <h2>Make it stupid fast: startup</h2>
+  <div class="label">Today: 1.15 s of nothing</div>
+  <div class="bar">
+    <div class="c1" style="flex:259">re-hash</div><div class="c2" style="flex:402">model</div>
+    <div class="c4" style="flex:71">files</div><div class="c3" style="flex:389">names</div>
+  </div>
+  <div class="label">Proposed (estimate): names on screen in ~0.1 s, meaning joins in the background</div>
+  <div class="bar">
+    <div class="c5" style="flex:100">names + words</div>
+    <div class="c6" style="flex:1021">model loads in background · results already showing · "semantic loading…"</div>
+  </div>
+  <ol style="font-size:0.72em">
+    <li><b>Serve before the model is ready</b>: open the socket after the file list; names and words answer immediately.</li>
+    <li><b>Stop re-hashing</b>: check size and modification time; full hash only on change.</li>
+    <li><b>Save the name index</b> in <code>snapshot.bin</code> and map it: no 0.39 s rebuild at start <em>or</em> after every save.</li>
+    <li><b>Warm the vector pages</b> in the background (<code>madvise WILLNEED</code>): no 0.5 s first search after reboot.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Shrink the footprint</h2>
+  <table>
+    <tr><th>Change</th><th>Saves (estimate)</th><th>Cost / risk</th></tr>
+    <tr><td>Unload the model after a few idle minutes</td><td class="good">~200 MB while idle</td><td>Reload is hidden once names come first</td></tr>
+    <tr><td>int8-quantized model (133 → ~35 MB)</td><td class="good">~100 MB, faster embedding</td><td>Must pass the quality gate; full reindex</td></tr>
+    <tr><td>Map model weights instead of copying</td><td>~130 MB becomes reclaimable</td><td>Needs ONNX Runtime support; unverified</td></tr>
+    <tr><td>Compact, mapped name index; drop hashes from memory</td><td>~50 MB</td><td>Cache format change</td></tr>
+    <tr><td>Thread pool instead of threads per search</td><td>~45 MB (Linux)</td><td>Small</td></tr>
+    <tr><td>f16 exact vectors (or rescore from SQLite)</td><td>Vector file 466 → ~280 MB</td><td>Rescoring precision; measure</td></tr>
+  </table>
+  <p style="font-size:0.7em">Idle with the model unloaded: <b class="good">~60–90 MB</b> (estimate), under the 150 MB target.</p>
+</section>
+
+<section>
+  <h2>Order of work</h2>
+  <ol>
+    <li><b>Names-first startup + no re-hash</b>: the wait disappears from view</li>
+    <li><b>Persisted name index + page warming</b>: no 0.4 s stalls, no slow first search</li>
+    <li><b>Model memory</b>: idle unload, then try int8 against the quality gate</li>
+    <li><b>Allocator / thread pool</b>: small, Linux-visible</li>
+  </ol>
+  <p class="note">Not yet measured: any of this on macOS (all numbers are Linux), the 1M-passage scan,
+  ONNX Runtime weight mapping. Each change lands with a before/after number from the same machine.</p>
+</section>
+
+</div></div>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script>Reveal.initialize({ hash: true, transition: 'none', backgroundTransition: 'none', width: 1280, height: 760, margin: 0.04 });</script>
+</body>
+</html>
