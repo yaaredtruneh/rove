@@ -39,6 +39,7 @@ pub struct Chunk {
 
 /// The model's tokenizer without its 512-token truncation, so a whole document can be
 /// measured. Copying a tokenizer copies its vocabulary, so make one and keep it.
+#[derive(Clone)]
 pub struct Chunker(Tokenizer);
 
 impl Chunker {

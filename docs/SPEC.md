@@ -196,7 +196,9 @@ Tiers make a large disk feel instantly searchable:
 - **Change detection**: `(dev, inode, size, mtime)` first; hash only when that changes.
   Read each file once (hash and extract from the same buffer).
 - **Pipeline**: bounded channels between crawl → extract (process pool only for PDF/DOCX
-  and other risky parsers; in-process for plain text) → chunk → embed (batched) → commit.
+  and other risky parsers; in-process for plain text) → chunk → embed → commit. Today:
+  names are published after the walk; passages are embedded one at a time (batching pads
+  to the longest passage and is slower) on up to four single-session workers.
 - **Commits**: small batches, each publishing a new generation. Results improve while indexing.
 - **Watcher**: FSEvents with a persisted last event ID, so a restart catches up without rescanning.
 - **Exclusions**: hidden entries, `~/Library` and the data dir are never indexed. Build
@@ -254,9 +256,10 @@ the generation it reflects (format version, schema, model identity, generation, 
 row IDs); a reader that finds a different key rebuilds it from SQLite:
 
 - `text/`: Tantivy BM25 over extracted text, updated incrementally by `rove index`.
-- `snapshot.bin`: file metadata, chunk offsets, f32 vectors, int8 codes, and scales for
-  one generation, memory-mapped by the daemon. Rewritten whole on every publish, which
-  costs O(index); append-only segments replace it with the watcher (Phase 2).
+- `snapshot.bin`: file metadata, chunk offsets, f32 vectors, int8 codes, scales, and the
+  filename index for one generation, memory-mapped by the daemon. Rewritten whole on
+  every publish, which costs O(index); append-only segments replace it with the watcher
+  (Phase 2).
 
 The target layout:
 

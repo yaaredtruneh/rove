@@ -5,10 +5,13 @@
 //! indexed root count at lower weight. Every query word must match: exactly, as a prefix,
 //! within one edit (typo), or as initials.
 use crate::{search::is_stopword, snapshot::File};
+use anyhow::{Result, ensure};
 use std::{
     collections::HashMap,
+    ops::{Deref, Range},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -103,17 +106,80 @@ fn containing_root(roots: &[&[u8]], dir: &[u8]) -> Option<usize> {
         (dir.starts_with(r) && matches!(dir.get(r.len()), None | Some(b'/'))).then_some(r.len())
     })
 }
+/// The bytes of a [`NameIndex`]: built in memory, or mapped from `snapshot.bin`.
+pub enum Bytes {
+    Owned(Vec<u8>),
+    Mapped(Arc<memmap2::Mmap>, Range<usize>),
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(map, range) => &map[range.clone()],
+        }
+    }
+}
+
 /// Every file's name terms, sorted, with posting lists and a by-length index for typo
-/// lookups.
-#[derive(Default)]
+/// lookups. It is one flat little-endian buffer, so a start maps it from `snapshot.bin`
+/// instead of rebuilding it: five counts (terms, postings, term lengths, files,
+/// vocabulary bytes), then term offsets, posting offsets, postings (file × 4 + kind),
+/// offsets into the by-length list, vocabulary ids by term length in characters, each
+/// file's stem word count, and the vocabulary's bytes.
 pub struct NameIndex {
-    vocab: Vec<String>,
-    /// Per vocabulary entry: (file, kind).
-    postings: Vec<Vec<(u32, u8)>>,
-    /// Vocabulary ids by term length in characters.
-    by_len: Vec<Vec<u32>>,
-    /// Words in each file's stem; an exact match of all of them ranks first.
-    stem_len: Vec<u8>,
+    bytes: Bytes,
+    at: Sections,
+}
+
+/// Where each part of a [`NameIndex`] starts, in bytes.
+#[derive(Clone, Copy)]
+struct Sections {
+    terms: usize,
+    postings_count: usize,
+    lengths: usize,
+    files: usize,
+    term_offsets: usize,
+    posting_offsets: usize,
+    postings: usize,
+    length_offsets: usize,
+    by_length: usize,
+    stem_len: usize,
+    vocab: usize,
+    end: usize,
+}
+
+const HEADER: usize = 20;
+
+impl Sections {
+    fn new(terms: usize, postings: usize, lengths: usize, files: usize, vocab: usize) -> Self {
+        let term_offsets = HEADER;
+        let posting_offsets = term_offsets + 4 * (terms + 1);
+        let posting_start = posting_offsets + 4 * (terms + 1);
+        let length_offsets = posting_start + 4 * postings;
+        let by_length = length_offsets + 4 * (lengths + 1);
+        let stem_len = by_length + 4 * terms;
+        let vocab_start = stem_len + files;
+        Self {
+            terms,
+            postings_count: postings,
+            lengths,
+            files,
+            term_offsets,
+            posting_offsets,
+            postings: posting_start,
+            length_offsets,
+            by_length,
+            stem_len,
+            vocab: vocab_start,
+            end: vocab_start + vocab,
+        }
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
 }
 
 /// The terms for one file's name and folders, with their kinds, and the stem's word count.
@@ -175,38 +241,154 @@ impl NameIndex {
                 map.entry(t).or_default().push((i as u32, kind));
             }
         }
+        assert!(
+            stem_len.len() < 1 << 30,
+            "too many files for the name index"
+        );
+        Self::from_terms(map, stem_len)
+    }
+
+    /// Lays out the terms of every file, and each file's stem length, in the flat form.
+    fn from_terms(map: HashMap<String, Vec<(u32, u8)>>, stem_len: Vec<u8>) -> Self {
+        let word = |n: usize| u32::try_from(n).expect("name index over 4 GiB");
         let mut entries: Vec<_> = map.into_iter().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut by_len: Vec<Vec<u32>> = Vec::new();
-        let mut vocab = Vec::with_capacity(entries.len());
-        let mut postings = Vec::with_capacity(entries.len());
+        let mut term_offsets = vec![0u32];
+        let mut posting_offsets = vec![0u32];
+        let mut postings = Vec::new();
+        let mut vocab = Vec::new();
+        let terms = entries.len();
         for (id, (t, mut p)) in entries.into_iter().enumerate() {
             let n = t.chars().count();
             if by_len.len() <= n {
                 by_len.resize(n + 1, Vec::new());
             }
-            by_len[n].push(id as u32);
+            by_len[n].push(word(id));
             p.sort_unstable();
             p.dedup();
-            vocab.push(t);
-            postings.push(p);
+            vocab.extend_from_slice(t.as_bytes());
+            term_offsets.push(word(vocab.len()));
+            postings.extend(p.iter().map(|&(file, kind)| file << 2 | u32::from(kind)));
+            posting_offsets.push(word(postings.len()));
         }
-        Self {
-            vocab,
-            postings,
-            by_len,
-            stem_len,
+        let mut length_offsets = vec![0u32];
+        for ids in &by_len {
+            length_offsets.push(length_offsets[length_offsets.len() - 1] + word(ids.len()));
         }
+        let mut out = Vec::new();
+        let counts = [
+            terms,
+            postings.len(),
+            by_len.len(),
+            stem_len.len(),
+            vocab.len(),
+        ];
+        for n in counts {
+            out.extend(word(n).to_le_bytes());
+        }
+        let sections = [term_offsets, posting_offsets, postings, length_offsets];
+        for v in sections.iter().flatten().chain(by_len.iter().flatten()) {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(stem_len);
+        out.extend(vocab);
+        Self::from_bytes(Bytes::Owned(out)).expect("a built name index is valid")
     }
+
+    /// Reads an index written by [`NameIndex::as_bytes`], checking every offset and
+    /// posting so a damaged file fails here rather than in a search.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
+        ensure!(bytes.len() >= HEADER, "truncated name index");
+        let count = |i: usize| u32_at(&bytes, 4 * i) as usize;
+        let at = Sections::new(count(0), count(1), count(2), count(3), count(4));
+        ensure!(at.end == bytes.len(), "name index has the wrong size");
+        let index = Self { bytes, at };
+        let ascending = |start: usize, n: usize, last: usize| {
+            let at = |i: usize| index.word(start, i) as usize;
+            at(0) == 0 && at(n) == last && (0..n).all(|i| at(i) <= at(i + 1))
+        };
+        ensure!(
+            ascending(at.term_offsets, at.terms, at.end - at.vocab)
+                && ascending(at.posting_offsets, at.terms, at.postings_count)
+                && ascending(at.length_offsets, at.lengths, at.terms)
+                && (0..at.postings_count)
+                    .all(|i| (index.word(at.postings, i) >> 2) < at.files as u32)
+                && (0..at.terms).all(|i| (index.word(at.by_length, i) as usize) < at.terms),
+            "damaged name index"
+        );
+        Ok(index)
+    }
+
+    /// The flat form [`NameIndex::from_bytes`] reads.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// How many files the index numbers.
+    pub fn files(&self) -> usize {
+        self.at.files
+    }
+
+    fn word(&self, section: usize, i: usize) -> u32 {
+        u32_at(&self.bytes, section + 4 * i)
+    }
+
+    fn term(&self, id: usize) -> &[u8] {
+        let start = self.word(self.at.term_offsets, id) as usize;
+        let end = self.word(self.at.term_offsets, id + 1) as usize;
+        &self.bytes[self.at.vocab + start..self.at.vocab + end]
+    }
+
+    /// The (file, kind) pairs of a vocabulary entry.
+    fn postings(&self, id: u32) -> impl Iterator<Item = (u32, u8)> + '_ {
+        let start = self.word(self.at.posting_offsets, id as usize) as usize;
+        let end = self.word(self.at.posting_offsets, id as usize + 1) as usize;
+        self.bytes[self.at.postings + 4 * start..self.at.postings + 4 * end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| {
+                let v = u32::from_le_bytes(b);
+                (v >> 2, (v & 3) as u8)
+            })
+    }
+
+    /// Vocabulary ids of terms `len` characters long.
+    fn of_length(&self, len: usize) -> impl Iterator<Item = u32> + '_ {
+        let range = if len < self.at.lengths {
+            let start = self.word(self.at.length_offsets, len) as usize;
+            start..self.word(self.at.length_offsets, len + 1) as usize
+        } else {
+            0..0
+        };
+        range.map(|i| self.word(self.at.by_length, i))
+    }
+
+    /// Words in a file's stem; an exact match of all of them ranks first.
+    fn stem_len(&self, file: u32) -> u8 {
+        self.bytes[self.at.stem_len + file as usize]
+    }
+
     /// Vocabulary entries matching `q`, with weights: exact 1, prefix 0.75–1, typo 0.6.
     fn lookup(&self, q: &str, typo: bool, out: &mut Vec<(u32, f32)>) {
-        let first = self.vocab.partition_point(|t| t.as_str() < q);
+        let qb = q.as_bytes();
+        let (mut first, mut last) = (0, self.at.terms);
+        while first < last {
+            let mid = first.midpoint(last);
+            if self.term(mid) < qb {
+                first = mid + 1;
+            } else {
+                last = mid;
+            }
+        }
         let qn = q.chars().count();
-        for (id, t) in self.vocab[first..].iter().enumerate() {
-            if !t.starts_with(q) {
+        for id in first..self.at.terms {
+            let t = self.term(id);
+            if !t.starts_with(qb) {
                 break;
             }
-            let id = (first + id) as u32;
+            let id = id as u32;
             if t.len() == q.len() {
                 out.push((id, 1.));
             } else if qn >= 2 {
@@ -218,15 +400,16 @@ impl NameIndex {
             // is compared as bytes, without collecting characters.
             let qc: Vec<char> = q.chars().collect();
             for len in qn - 1..=qn + 1 {
-                for &id in self.by_len.get(len).into_iter().flatten() {
-                    let t = &self.vocab[id as usize];
-                    if len < 4 || t.starts_with(q) {
+                for id in self.of_length(len) {
+                    let t = self.term(id as usize);
+                    if len < 4 || t.starts_with(qb) {
                         continue;
                     }
                     let close = if q.is_ascii() && t.is_ascii() {
-                        within_one_edit(q.as_bytes(), t.as_bytes())
+                        within_one_edit(qb, t)
                     } else {
-                        within_one_edit(&qc, &t.chars().collect::<Vec<_>>())
+                        std::str::from_utf8(t)
+                            .is_ok_and(|t| within_one_edit(&qc, &t.chars().collect::<Vec<_>>()))
                     };
                     if close {
                         out.push((id, 0.6));
@@ -254,7 +437,7 @@ impl NameIndex {
             .into_iter()
             .filter(|&(f, _)| allowed[f as usize])
             // Fewer extra words in the name ranks higher among equal matches.
-            .map(|(f, s)| (f as usize, s - 0.001 * f32::from(self.stem_len[f as usize])))
+            .map(|(f, s)| (f as usize, s - 0.001 * f32::from(self.stem_len(f))))
             .collect();
         result.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         result.truncate(k);
@@ -278,7 +461,7 @@ impl NameIndex {
             matches.clear();
             self.lookup(word, true, &mut matches);
             for &(id, w) in &matches {
-                for &(file, kind) in &self.postings[id as usize] {
+                for (file, kind) in self.postings(id) {
                     let w = match kind {
                         TOKEN | WHOLE => w,
                         ACRONYM if w == 1. => 0.7,
@@ -305,7 +488,7 @@ impl NameIndex {
                 if w.iter().all(|&x| x > 0.4) {
                     score += 0.1;
                 }
-                if w.iter().all(|&x| x == 1.) && self.stem_len[file as usize] as usize == n {
+                if w.iter().all(|&x| x == 1.) && usize::from(self.stem_len(file)) == n {
                     score += 0.3;
                 }
                 scores.insert(file, score);
@@ -323,7 +506,7 @@ impl NameIndex {
         let mut matches = Vec::new();
         self.lookup(joined, true, &mut matches);
         for &(id, w) in &matches {
-            for &(file, kind) in &self.postings[id as usize] {
+            for (file, kind) in self.postings(id) {
                 if kind == WHOLE {
                     let s = w + 0.1 + if w == 1. { 0.3 } else { 0. };
                     let e = scores.entry(file).or_default();
@@ -355,7 +538,7 @@ mod tests {
         NameIndex::build(&files, &["/home".into()])
     }
     fn top(ix: &NameIndex, q: &str) -> Option<usize> {
-        let allowed = vec![true; ix.stem_len.len()];
+        let allowed = vec![true; ix.at.files];
         ix.search(q, &allowed, 10).first().map(|r| r.0)
     }
     #[test]
@@ -399,6 +582,18 @@ mod tests {
         assert_eq!(top(&ix, "vs code"), Some(4));
         assert_eq!(top(&ix, "zoom"), Some(5));
         assert_eq!(top(&ix, "the zoom installer"), Some(0));
+    }
+    #[test]
+    fn a_damaged_name_index_is_refused() {
+        let ix = index(&["/home/Recipes/sourdough-starter.md", "/home/zoom notes.txt"]);
+        let bytes = ix.as_bytes().to_vec();
+        let copy = NameIndex::from_bytes(Bytes::Owned(bytes.clone())).unwrap();
+        assert_eq!(top(&copy, "sourdoguh"), Some(0));
+        assert!(NameIndex::from_bytes(Bytes::Owned(bytes[..bytes.len() - 1].to_vec())).is_err());
+        let mut far_posting = bytes;
+        let at = ix.at.postings;
+        far_posting[at..at + 4].copy_from_slice(&(9u32 << 2).to_le_bytes());
+        assert!(NameIndex::from_bytes(Bytes::Owned(far_posting)).is_err());
     }
     #[test]
     fn folders_above_the_root_and_partial_matches_do_not_count() {

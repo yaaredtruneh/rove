@@ -10,7 +10,11 @@
     reason = "mapping the file and viewing its bytes as vectors; each has a SAFETY comment"
 )]
 
-use crate::{model::DIM, names::NameIndex, store};
+use crate::{
+    model::DIM,
+    names::{self, NameIndex},
+    store,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use std::{
@@ -19,13 +23,15 @@ use std::{
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
+    thread,
 };
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("snapshot.bin stores little-endian vectors");
 
 const MAGIC: &[u8; 8] = b"ROVESNAP";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const FILE_NAME: &str = "snapshot.bin";
 const NONE: u32 = u32::MAX;
 
@@ -42,7 +48,8 @@ pub struct File {
     pub modified: u64,
     /// BLAKE3 of the contents, or `metadata:size:modified` for unread formats.
     pub hash: String,
-    /// The last index attempt failed; what is indexed is an older version.
+    /// The last index attempt failed, or the contents are not read yet; what is indexed
+    /// is an older version, or only the name.
     pub stale: bool,
     /// Byte offsets of PDF page starts in the extracted text.
     pub pages: Vec<usize>,
@@ -71,7 +78,7 @@ pub enum Vectors {
     },
     /// Mapped from `snapshot.bin`: `count` vectors starting at byte `offset`.
     Mapped {
-        map: memmap2::Mmap,
+        map: Arc<memmap2::Mmap>,
         offset: usize,
         count: usize,
     },
@@ -161,6 +168,18 @@ impl Snapshot {
         vectors: Vectors,
         roots: Vec<PathBuf>,
     ) -> Self {
+        let names = NameIndex::build(&files, &roots);
+        Self::with_names(generation, files, passages, vectors, roots, names)
+    }
+
+    fn with_names(
+        generation: u64,
+        files: Vec<File>,
+        passages: Vec<Passage>,
+        vectors: Vectors,
+        roots: Vec<PathBuf>,
+        names: NameIndex,
+    ) -> Self {
         let ids = files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let mut spans = vec![(0, 0); files.len()];
         for (i, p) in passages.iter().enumerate() {
@@ -172,7 +191,6 @@ impl Snapshot {
                 span.1 = i as u32 + 1;
             }
         }
-        let names = NameIndex::build(&files, &roots);
         Self {
             generation,
             files,
@@ -184,6 +202,23 @@ impl Snapshot {
             spans,
         }
     }
+    /// Starts reading the mapped vector codes and names into memory on another thread,
+    /// so the first search after a start or a new generation doesn't wait on page faults.
+    pub fn warm(&self) {
+        let Vectors::Mapped { map, offset, count } = &self.vectors else {
+            return;
+        };
+        let map = Arc::clone(map);
+        let start = offset + count * DIM * 4;
+        let _ = map.advise_range(memmap2::Advice::WillNeed, start, map.len() - start);
+        thread::spawn(move || {
+            let touched = (start..map.len())
+                .step_by(4096)
+                .fold(0u8, |a, i| a ^ map[i]);
+            std::hint::black_box(touched);
+        });
+    }
+
     /// Indices into `passages` of `file`'s passages.
     pub fn passages_of(&self, file: usize) -> Range<usize> {
         let (a, b) = self.spans[file];
@@ -220,10 +255,11 @@ impl Snapshot {
         let mut ids = HashMap::new();
         let mut stmt = conn.prepare(
             "SELECT id, path, ext, size, modified, hash, pages,
-                    EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
+                    hash = ?1
+                    OR EXISTS(SELECT 1 FROM failures WHERE failures.path=files.path)
              FROM files ORDER BY path",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([crate::ingest::PENDING])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             ids.insert(id, files.len());
@@ -280,6 +316,11 @@ impl Snapshot {
         read(&dir.join(FILE_NAME), &key)
     }
 }
+/// Writes the cache for the generation `conn` is about to commit, whose key is `key`.
+pub fn write_current(dir: &Path, conn: &Connection, identity: &str, key: &str) -> Result<()> {
+    write(dir, key, &Snapshot::load(conn, identity)?)
+}
+
 /// Rebuild the cache for the current generation (after `rove index` commits).
 pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
     let conn = store::read(dir)?;
@@ -294,6 +335,7 @@ pub fn refresh(dir: &Path, identity: &str) -> Result<()> {
 /// Identifies one published generation of the database for derived indexes.
 pub fn key(conn: &Connection, identity: &str) -> Result<String> {
     let generation = store::get(conn, "generation")?.context("missing generation")?;
+    let publish = store::get(conn, "publish_id")?.unwrap_or_default();
     // Rowid maxima are O(log n); every publish also bumps the generation.
     let max = |table: &str| -> Result<i64> {
         Ok(conn.query_row(
@@ -303,7 +345,7 @@ pub fn key(conn: &Connection, identity: &str) -> Result<String> {
         )?)
     };
     Ok(format!(
-        "{FORMAT}|{}|{identity}|{generation}|{}|{}",
+        "{FORMAT}|{}|{identity}|{generation}|{publish}|{}|{}",
         store::SCHEMA,
         max("files")?,
         max("chunks")?,
@@ -355,7 +397,7 @@ fn align(n: usize) -> usize {
 }
 // Layout: magic, format, key, generation, metadata length, metadata, padding to 64
 // bytes, then passages × DIM little-endian f32 vectors, passages × DIM int8 codes,
-// and passages f32 scales.
+// passages f32 scales, and the name index (see [`NameIndex`]).
 fn write(dir: &Path, key: &str, s: &Snapshot) -> Result<()> {
     let mut meta = Out(Vec::new());
     meta.u64(s.files.len() as u64);
@@ -405,6 +447,7 @@ fn write(dir: &Path, key: &str, s: &Snapshot) -> Result<()> {
         for x in s.vectors.scales() {
             w.write_all(&x.to_le_bytes())?;
         }
+        w.write_all(s.names.as_bytes())?;
         w.flush()?;
     }
     tmp.as_file().sync_all()?;
@@ -415,7 +458,7 @@ fn read(path: &Path, key: &str) -> Result<Snapshot> {
     let file = fs::File::open(path)?;
     // SAFETY: the file is replaced by rename, never rewritten in place, so a mapped
     // generation stays immutable while it is in use.
-    let map = unsafe { memmap2::Mmap::map(&file)? };
+    let map = Arc::new(unsafe { memmap2::Mmap::map(&file)? });
     let mut r = In(&map);
     ensure!(r.take(8)? == MAGIC, "not a snapshot");
     ensure!(r.u32()? == FORMAT, "snapshot format changed");
@@ -433,16 +476,27 @@ fn read(path: &Path, key: &str) -> Result<Snapshot> {
     let roots = (0..nroots)
         .map(|_| Ok(store::from_bytes(r.bytes()?.to_vec())))
         .collect::<Result<_>>()?;
+    let names_start = offset + passages.len() * (DIM * 5 + 4);
     ensure!(
-        map.len() == offset + passages.len() * (DIM * 5 + 4),
+        map.len() >= names_start,
         "snapshot vector section has the wrong size"
+    );
+    let names = NameIndex::from_bytes(names::Bytes::Mapped(
+        Arc::clone(&map),
+        names_start..map.len(),
+    ))?;
+    ensure!(
+        names.files() == files.len(),
+        "snapshot name index is for other files"
     );
     let vectors = Vectors::Mapped {
         map,
         offset,
         count: passages.len(),
     };
-    Ok(Snapshot::new(generation, files, passages, vectors, roots))
+    Ok(Snapshot::with_names(
+        generation, files, passages, vectors, roots, names,
+    ))
 }
 
 fn read_files(r: &mut In) -> Result<Vec<File>> {
@@ -539,6 +593,9 @@ mod tests {
         assert_eq!(r.passages[0].page_end, None);
         assert_eq!(r.roots, vec![PathBuf::from("/docs")]);
         assert_eq!(r.passages_of(0), 0..1);
+        assert_eq!(r.names.as_bytes(), s.names.as_bytes());
+        let allowed = [true];
+        assert_eq!(r.names.search("a", &allowed, 1)[0].0, 0);
         assert!(read(&dir.path().join(FILE_NAME), "k2").is_err());
         let bytes = fs::read(dir.path().join(FILE_NAME)).unwrap();
         fs::write(dir.path().join(FILE_NAME), &bytes[..bytes.len() - 4]).unwrap();

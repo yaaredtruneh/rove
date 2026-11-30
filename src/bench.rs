@@ -374,6 +374,7 @@ fn request(query: String, mode: Mode, limit: usize) -> Request {
         limit,
         directory: None,
         file_type: None,
+        partial: false,
     }
 }
 

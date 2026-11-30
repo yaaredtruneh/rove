@@ -9,6 +9,8 @@
 //! Queries go to the daemon from a worker thread, so typing never waits for a search.
 //! Each query carries a sequence number; a response older than the one on screen is
 //! dropped, and queries that pile up while one is running collapse into the newest.
+//! Right after the daemon starts, its model may still be loading: results then come
+//! from names and text, the screen says so, and the query is asked again shortly.
 
 mod app;
 mod draw;
@@ -34,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Redraw cadence while idle; also bounds how late a finished search appears.
@@ -61,6 +63,9 @@ pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
     let _ = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let outcome = (|| -> Result<Exit> {
         loop {
+            if let Some(job) = app.take_search(Instant::now()) {
+                searcher.jobs.send(job)?;
+            }
             while let Ok((seq, response)) = searcher.results.try_recv() {
                 app.receive(seq, response);
             }
@@ -92,9 +97,6 @@ pub fn run(dir: &Path, limit: usize) -> Result<Exit> {
             }
             if live_updates.is_none() && !app.query.is_empty() {
                 live_updates = Some(live::spawn());
-            }
-            if let Some(job) = app.take_search() {
-                searcher.jobs.send(job)?;
             }
         }
     })();

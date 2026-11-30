@@ -52,6 +52,14 @@ fn hint(app: &App) -> String {
 fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     let right = match (app.latency_ms, &app.error) {
         (_, Some(_)) => " error ".to_owned(),
+        (Some(ms), _) if app.semantic_pending => format!(
+            " {} results · {ms:.0} ms · by name and text; meaning is loading… ",
+            app.results.len()
+        ),
+        (Some(ms), _) if let Some(why) = &app.semantic_error => format!(
+            " {} results · {ms:.0} ms · by name and text; {why} ",
+            app.results.len()
+        ),
         (Some(ms), _) => format!(" {} results · {ms:.0} ms ", app.results.len()),
         (None, _) => String::new(),
     };
@@ -356,6 +364,7 @@ mod tests {
     use super::*;
     use crate::tui::app::tests::{app, press, typed};
     use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn civil_dates() {
@@ -429,10 +438,80 @@ mod tests {
     }
 
     #[test]
+    fn results_by_name_and_text_say_whether_meaning_is_loading_or_failed() {
+        let mut app = app();
+        typed(&mut app, "lease");
+        app.take_search(Instant::now());
+        app.latency_ms = Some(3.);
+        app.semantic_pending = true;
+        let rows = screen(&mut app);
+        assert!(
+            rows[2].contains("0 results · 3 ms · by name and text; meaning is loading…"),
+            "{}",
+            rows[2]
+        );
+        app.semantic_pending = false;
+        let rows = screen(&mut app);
+        assert!(rows[2].contains("0 results · 3 ms ╯"), "{}", rows[2]);
+        app.semantic_error = Some("cannot load the model".into());
+        let rows = screen(&mut app);
+        let expected = "0 results · 3 ms · by name and text; cannot load the model ╯";
+        assert!(rows[2].contains(expected), "{}", rows[2]);
+    }
+
+    fn hit(path: &str) -> Hit {
+        serde_json::from_value(serde_json::json!({
+            "path": path, "excerpt": null, "excerpt_truncated": false,
+            "start_byte": null, "end_byte": null, "page": null, "page_end": null,
+            "size": 10, "modified_unix_ms": 0, "content_hash": "", "stale": false,
+            "matched_by": ["name"],
+        }))
+        .unwrap()
+    }
+
+    fn answer(paths: &[&str], semantic_pending: bool) -> crate::search::Response {
+        crate::search::Response {
+            version: 1,
+            generation: 1,
+            results: paths.iter().map(|p| hit(p)).collect(),
+            timings: crate::search::Timings::default(),
+            semantic_pending,
+            semantic_error: None,
+        }
+    }
+
+    #[test]
+    fn the_answer_once_the_model_loads_keeps_the_focus_on_the_same_file() {
+        let mut app = app();
+        typed(&mut app, "lease");
+        let (seq, _) = app.take_search(Instant::now()).unwrap();
+        app.receive(seq, Ok(answer(&["/a/lease.txt", "/a/rent.txt"], true)));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let focused = |rows: &[String]| rows.iter().find(|r| r.contains('▌')).cloned();
+        assert!(focused(&screen(&mut app)).unwrap().contains("rent.txt"));
+
+        let (seq, _) = app
+            .take_search(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let reordered = ["/a/tenancy.pdf", "/a/lease.txt", "/a/rent.txt"];
+        app.receive(seq, Ok(answer(&reordered, false)));
+        let rows = screen(&mut app);
+        assert!(focused(&rows).unwrap().contains("rent.txt"), "{rows:#?}");
+
+        typed(&mut app, "s");
+        let (seq, _) = app.take_search(Instant::now()).unwrap();
+        app.receive(seq, Ok(answer(&reordered, false)));
+        assert!(
+            focused(&screen(&mut app)).unwrap().contains("tenancy.pdf"),
+            "a new query"
+        );
+    }
+
+    #[test]
     fn apps_and_tabs_are_listed_above_files_and_keep_the_focus_steady() {
         let mut app = app();
         typed(&mut app, "git");
-        app.take_search();
+        app.take_search(Instant::now());
         app.results = vec![
             serde_json::from_value(serde_json::json!({
                 "path": "/Users/me/Projects/notes on git.md", "excerpt": null,
@@ -476,7 +555,7 @@ mod tests {
     fn a_browser_lists_its_tabs_or_says_why_it_cant() {
         let mut app = app();
         typed(&mut app, "chrome");
-        app.take_search();
+        app.take_search(Instant::now());
         let chrome = Item::App {
             path: "/Applications/Google Chrome.app".into(),
             running: true,

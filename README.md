@@ -177,11 +177,13 @@ actionable error. Real cloud-provider behavior has not been validated; select do
 local files for this prototype.
 
 An index run detects additions, changes, renames, and removals in its selected roots.
-It publishes one SQLite transaction, then updates the derived full-text index and
-snapshot file; queries pin a committed generation and remap the snapshot on the next
-request after a generation changes. That first request pays reload latency, disclosed
-separately from steady-state benchmarks. An unchanged
-reindex still updates the freshness timestamp and generation.
+It walks first and publishes every name, so the whole tree is findable by name before
+any file is read; a document not read yet is listed as stale. New documents then fill
+in with their contents, in batches. Each publish is one SQLite transaction followed by a
+full-text update; the first and last publishes also write the matching snapshot file,
+and the daemon rebuilds it for the batches in between. Queries pin a committed
+generation and remap the snapshot on the next request after a generation changes. An
+unchanged reindex still updates the freshness timestamp and generation.
 
 Failed extraction preserves prior searchable contents and marks them stale. A newly
 failed file remains discoverable by filename. Unreadable files are counted on stderr
@@ -194,8 +196,11 @@ Bounds: one indexing process per data directory; 20 MiB supported-file input, 8 
 extracted text/XML, 2,000 PDF pages, 10-second extraction subprocess deadline, and 512 MiB
 staging budget per index run. Select smaller roots if the staging limit is exceeded.
 Parsers are not a hardened malicious-document sandbox. Indexing runs at reduced process
-priority, and model inference uses bounded CPU threads (`--threads`, default 2). A single
-active daemon request bounds concurrent inference; slow clients have read/write deadlines.
+priority, and model inference uses bounded CPU threads (`--threads`, default 2, per
+model). Indexing embeds one passage at a time on several models at once, one per
+`--threads` cores and at most four, each holding its own ~200 MB copy of the model. A
+single active daemon request bounds concurrent inference; slow clients have read/write
+deadlines.
 
 ## Model and persistence
 
@@ -204,18 +209,25 @@ active daemon request bounds concurrent inference; slow clients have read/write 
 - Runtime: fastembed 7.6.1 / ONNX Runtime via ort 2.0.0-rc.15, CLS pooling, normalized
   384-dimensional vectors. The documented retrieval instruction is added exactly once
   to queries and never to passages. No result cache is used.
-- Local model files are checksummed on load. Identity includes model file hashes,
-  pooling, dimensions, normalization, and chunker version. Incompatible indexes fail
-  clearly; use a fresh data directory and rebuild. No vectors from different models mix.
+- Local model files are checked against their BLAKE3 manifest; a load hashes them again
+  only when a file's size, times or inode changed since the last check. Identity includes
+  model file hashes, pooling, dimensions, normalization, and chunker version.
+  Incompatible indexes fail clearly; use a fresh data directory and rebuild. No vectors
+  from different models mix.
 - SQLite (`index.sqlite3`) is the source of truth: metadata, extracted text, and vectors.
   Two indexes are derived from it and rebuilt automatically when they do not match the
   current generation: `text/` (Tantivy BM25) and `snapshot.bin` (file metadata, chunk
-  offsets, float32 vectors, int8 codes). The daemon memory-maps `snapshot.bin` instead of
-  copying vectors onto its heap, and never loads document text: excerpts read the
-  returned files' text from SQLite. At 171k files / 248k chunks the daemon's physical
-  footprint is about 290 MB (842 MB before memory-mapping), plus reclaimable mapped pages.
-  ARM64 scans use NEON. Cold startup differs from warm CLI latency. The local socket
-  directory is private and peers must have the current UID.
+  offsets, float32 vectors, int8 codes, and the filename index). The daemon memory-maps
+  `snapshot.bin` instead of copying it onto its heap, and never loads document text:
+  excerpts read the returned files' text from SQLite. At 171k files / 248k chunks the
+  daemon's physical footprint is about 290 MB (842 MB before memory-mapping), plus
+  reclaimable mapped pages. ARM64 scans use NEON. A starting daemon answers by name and
+  text in about 0.1 s and loads the model on another thread; until then the search screen
+  says results by meaning are still loading, and the command line waits for them. When
+  they arrive, the focus stays on the file it was on. A failed load is reported (the
+  search screen still answers by name and text) and tried again on the next search; a
+  model replaced while Rove runs needs `rove stop`. The local socket directory is
+  private and peers must have the current UID.
 
 ## Checks
 

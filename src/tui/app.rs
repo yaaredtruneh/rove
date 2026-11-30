@@ -13,10 +13,15 @@ use ratatui::{
     layout::Rect,
     widgets::ListState,
 };
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// Rows per wheel notch or ⌥↑/⌥↓.
 const SCROLL_STEP: isize = 3;
+/// How soon to ask again while the model is still loading.
+const RETRY: Duration = Duration::from_millis(100);
 
 /// What the screen should do after a key.
 #[derive(Debug, PartialEq)]
@@ -46,6 +51,14 @@ pub(super) struct App {
     pub(super) latency_ms: Option<f64>,
     pub(super) status: Option<String>,
     pub(super) error: Option<String>,
+    /// The results shown come from names and text only: the model is still loading.
+    pub(super) semantic_pending: bool,
+    /// Why results by meaning are missing from the last answer.
+    pub(super) semantic_error: Option<String>,
+    /// When to send the query again to get results by meaning.
+    retry_at: Option<Instant>,
+    /// The search that asked the same query again; its answer keeps the focus.
+    retried_seq: u64,
     /// The focused result's text, and which result and passage it was loaded for.
     pub(super) document: Option<Document>,
     pub(super) document_for: Option<(PathBuf, Option<usize>)>,
@@ -70,6 +83,10 @@ impl App {
             latency_ms: None,
             status: None,
             error: None,
+            semantic_pending: false,
+            semantic_error: None,
+            retry_at: None,
+            retried_seq: 0,
             document: None,
             document_for: None,
             preview_area: Rect::default(),
@@ -158,8 +175,24 @@ impl App {
         match answer {
             Ok(r) => {
                 self.latency_ms = r.timings.client_total_ms;
+                self.semantic_pending = r.semantic_pending;
+                self.semantic_error = r.semantic_error;
+                self.retry_at = r.semantic_pending.then(|| Instant::now() + RETRY);
+                let focused = self.selected().map(|hit| hit.path.clone());
+                let on_live = self.selected_live().is_some();
                 self.results = r.results;
-                self.list.select((!self.results.is_empty()).then_some(0));
+                let kept = match focused {
+                    _ if seq != self.retried_seq => None,
+                    _ if on_live => self.list.selected(),
+                    Some(path) => self
+                        .results
+                        .iter()
+                        .position(|hit| hit.path == path)
+                        .map(|i| i + self.live_hits.len()),
+                    None => None,
+                };
+                self.list
+                    .select(kept.or((!self.results.is_empty()).then_some(0)));
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
@@ -254,15 +287,24 @@ impl App {
     }
 
     /// The search to send after an edit. An empty query clears the results instead.
-    pub(super) fn take_search(&mut self) -> Option<Job> {
-        if !std::mem::take(&mut self.edited) {
+    pub(super) fn take_search(&mut self, now: Instant) -> Option<Job> {
+        let retry = self.retry_at.is_some_and(|at| at <= now);
+        let edited = std::mem::take(&mut self.edited);
+        if !edited && !retry {
             return None;
         }
         self.seq += 1;
-        self.status = None;
+        if edited {
+            self.status = None;
+        } else {
+            self.retried_seq = self.seq;
+        }
+        self.retry_at = None;
         self.match_live();
         if self.query.trim().is_empty() {
             self.shown_seq = self.seq;
+            self.semantic_pending = false;
+            self.semantic_error = None;
             self.results.clear();
             self.list.select(None);
             self.latency_ms = None;
@@ -275,6 +317,7 @@ impl App {
             limit: self.limit,
             directory: None,
             file_type: None,
+            partial: true,
         };
         Some((self.seq, request))
     }
@@ -336,16 +379,44 @@ pub(super) mod tests {
     fn typing_sends_one_search_per_edit_and_empty_clears() {
         let mut app = app();
         typed(&mut app, "lease");
-        let (seq, request) = app.take_search().unwrap();
+        let (seq, request) = app.take_search(Instant::now()).unwrap();
         assert_eq!(
             (seq, request.query.as_str(), request.limit),
             (1, "lease", 10)
         );
-        assert!(app.take_search().is_none());
+        assert!(app.take_search(Instant::now()).is_none());
 
         press(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
-        assert!(app.take_search().is_none());
+        assert!(app.take_search(Instant::now()).is_none());
         assert_eq!(app.shown_seq, app.seq);
+    }
+
+    fn answer(semantic_pending: bool) -> Response {
+        Response {
+            version: 1,
+            generation: 1,
+            results: Vec::new(),
+            timings: crate::search::Timings::default(),
+            semantic_pending,
+            semantic_error: None,
+        }
+    }
+
+    #[test]
+    fn a_search_answered_before_the_model_loads_is_asked_again() {
+        let mut app = app();
+        typed(&mut app, "lease");
+        let (seq, request) = app.take_search(Instant::now()).unwrap();
+        assert!(request.partial);
+        app.receive(seq, Ok(answer(true)));
+        assert!(app.semantic_pending);
+        assert!(app.take_search(Instant::now()).is_none(), "not at once");
+        let (seq, request) = app.take_search(Instant::now() + RETRY).unwrap();
+        assert_eq!(request.query, "lease");
+
+        app.receive(seq, Ok(answer(false)));
+        assert!(!app.semantic_pending);
+        assert!(app.take_search(Instant::now() + RETRY).is_none());
     }
 
     #[test]
@@ -356,6 +427,8 @@ pub(super) mod tests {
             generation: 2,
             results: Vec::new(),
             timings: crate::search::Timings::default(),
+            semantic_pending: false,
+            semantic_error: None,
         };
         app.receive(2, Ok(response));
         app.receive(1, Err("old".into()));
@@ -411,6 +484,6 @@ pub(super) mod tests {
         let mut app = app();
         app.paste("written\nnotice");
         assert_eq!(app.query, "written notice");
-        assert!(app.take_search().is_some());
+        assert!(app.take_search(Instant::now()).is_some());
     }
 }

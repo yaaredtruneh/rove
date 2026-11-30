@@ -50,6 +50,7 @@ fn request(q: &str, mode: Mode, limit: usize) -> Request {
         limit,
         directory: None,
         file_type: None,
+        partial: false,
     }
 }
 

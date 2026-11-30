@@ -1,7 +1,8 @@
 //! The search daemon and its client.
 //!
-//! Loading the model and mapping the index takes up to a few seconds; the daemon pays
-//! that once and then answers each query in milliseconds. It listens on a Unix socket
+//! Loading the model takes about a second; the daemon pays that once and then answers
+//! each query in milliseconds. It maps the index and answers by name and text first,
+//! while the model loads on another thread. It listens on a Unix socket
 //! in a private per-user folder (`/tmp/rove-UID/`), accepts only peers running as the
 //! same user, and serves one request at a time: a line of JSON in, a line of JSON out.
 //!
@@ -133,6 +134,7 @@ fn peer_is_current_user(stream: &UnixStream) -> Result<()> {
 
 /// `rove daemon`: loads the engine and answers queries until killed.
 pub fn serve(dir: &Path, threads: usize) -> Result<()> {
+    platform::limit_malloc_arenas();
     store::private_dir(dir)?;
     let _lock = FileLock::acquire(&dir.join("daemon.lock"))?;
     let socket = socket_path(dir)?;
@@ -145,7 +147,7 @@ pub fn serve(dir: &Path, threads: usize) -> Result<()> {
         fs::remove_file(&socket)?;
     }
     let load = Instant::now();
-    let mut engine = Engine::load(dir, threads)?;
+    let mut engine = Engine::start(dir, threads)?;
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     let _socket = RemoveOnDrop(socket.clone());
@@ -155,7 +157,7 @@ pub fn serve(dir: &Path, threads: usize) -> Result<()> {
     fs::write(dir.join("daemon.json"), serde_json::to_vec(&info)?)?;
     let _info = RemoveOnDrop(dir.join("daemon.json"));
     eprintln!(
-        "Rove ready: {} (generation {}, cold engine load {:.1} ms)",
+        "Rove ready: {} (generation {}, index mapped in {:.1} ms; the model is loading)",
         socket.display(),
         engine.snapshot.generation,
         crate::elapsed_ms(load)
@@ -297,7 +299,7 @@ pub fn ensure_running(dir: &Path, threads: usize) -> Result<()> {
     let log = dir.join("daemon.log");
     let tty = std::io::stderr().is_terminal();
     if tty {
-        eprint!("Starting Rove (loading the model and index)…");
+        eprint!("Starting Rove…");
     }
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--data-dir")
